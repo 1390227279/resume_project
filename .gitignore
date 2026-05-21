@@ -47,3 +47,5 @@ models/
 *.swo
 .DS_Store
 Thumbs.db
+
+!README.md
