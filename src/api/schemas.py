@@ -1,0 +1,68 @@
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any
+
+# ==========================================
+# 1. 前端输入请求模型
+# ==========================================
+class TaskSubmitRequest(BaseModel):
+    jd_text: str = Field(..., description="HR 输入的岗位需求 (JD)")
+    target_count: int = Field(10, description="期望最终输出候选人数量", ge=1, le=50)
+
+# ==========================================
+# 2. 客观简历特征模型 (S2 DeepSeek-VL 输出规范)
+# ==========================================
+class BasicsModel(BaseModel):
+    name: str = Field(default="未命名")
+    label: str = Field(default="")
+    email: str = Field(default="")
+    phone: str = Field(default="")
+
+class WorkModel(BaseModel):
+    name: str = Field(default="某公司")
+    position: str = Field(default="未知职位")
+    startDate: str = Field(default="")
+    endDate: str = Field(default="")
+    summary: str = Field(default="")
+
+class EducationModel(BaseModel):
+    institution: str = Field(default="某学校")
+    area: str = Field(default="未知专业")
+    studyType: str = Field(default="")
+    startDate: str = Field(default="")
+    endDate: str = Field(default="")
+
+class SkillModel(BaseModel):
+    name: str = Field(default="专业技能")
+    keywords: List[str] = Field(default_factory=list)
+
+class ParsedResumeSchema(BaseModel):
+    basics: BasicsModel = Field(default_factory=BasicsModel)
+    work: List[WorkModel] = Field(default_factory=list)
+    education: List[EducationModel] = Field(default_factory=list)
+    skills: List[SkillModel] = Field(default_factory=list)
+
+# ==========================================
+# 3. 主观逻辑评估模型 (S3 Qwen 输出规范)
+# ==========================================
+class RadarDimensions(BaseModel):
+    technical: int = Field(default=0, ge=0, le=100)
+    experience: int = Field(default=0, ge=0, le=100)
+    education: int = Field(default=0, ge=0, le=100)
+    communication: int = Field(default=0, ge=0, le=100)
+    leadership: int = Field(default=0, ge=0, le=100)
+    stability: int = Field(default=0, ge=0, le=100)
+
+class AIEvaluationSchema(BaseModel):
+    overall_score: int = Field(..., description="综合得分")
+    radar_dimensions: RadarDimensions = Field(default_factory=RadarDimensions)
+    pros: List[str] = Field(default_factory=list)
+    cons: List[str] = Field(default_factory=list)
+    advice: str = Field(default="暂无建议")
+
+# ==========================================
+# 4. 前端输出响应模型
+# ==========================================
+class CandidateData(BaseModel):
+    resume_id: str
+    ai_evaluation: AIEvaluationSchema
+    parsed_resume: ParsedResumeSchema

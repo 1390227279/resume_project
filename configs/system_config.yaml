@@ -1,0 +1,23 @@
+# ========================
+# Nexus Core 全局系统配置
+# ========================
+
+system:
+  project_name: "Nexus Core Resume AI"
+  version: "1.0.0"
+  env: "production"
+
+hardware_allocation:
+  stage1_recall: "cuda:0"   # BGE 向量模型极其轻量，与视觉模型同驻 GPU-0
+  stage2_vision: "cuda:0"   # DeepSeek-VL (约需 15GB 显存)
+  stage3_decision: "cuda:1" # Qwen-7B (约需 14GB 显存)
+
+thresholds:
+  faiss_top_k: 10              # 漏斗第一层默认召回人数
+  vram_warning_mb: 28000       # 显存预警线 (V100 32G的 87%)
+  timeout_seconds: 60          # 微服务 HTTP 调用超时熔断时间
+
+paths:
+  raw_resumes_dir: "./data/raw_resumes"
+  vector_db_dir: "./data/vector_db"
+  logs_dir: "./logs"

@@ -1,0 +1,49 @@
+# ==============================================================================
+# Nexus Core - Git 忽略配置
+# ==============================================================================
+
+# 1. 虚拟环境与依赖
+venv/
+env/
+.env
+.venv
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# 2. 敏感配置与密钥 (绝对不能提交！)
+.env
+.env.*
+*.pem
+secrets.json
+config/local_settings.py
+
+# 3. 本地日志与运行缓存
+logs/
+*.log
+*.log.*
+/tmp/
+.celery/
+celerybeat-schedule.db
+celerybeat.pid
+
+# 4. 业务数据与模型权重 (防止撑爆 Git)
+data/
+models/
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.md
+
+# 5. IDE 与系统文件
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
