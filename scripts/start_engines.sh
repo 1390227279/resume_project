@@ -37,6 +37,10 @@ check_port() {
     fi
 }
 
+echo "🐳 确保 Ollama Docker 运行中..."
+docker start ollama_s2 2>/dev/null || true
+sleep 2
+
 echo "🔍 进行环境与端口预检..."
 check_port 8002 "Stage 2 视觉大脑"
 check_port 8001 "Stage 3 决策大脑"

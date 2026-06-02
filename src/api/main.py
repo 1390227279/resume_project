@@ -72,42 +72,67 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         for idx, filename in enumerate(recalled_filenames):
             pdf_path = os.path.join(RAW_RESUME_DIR, filename)
             img_uuid = uuid.uuid4().hex[:8]
-            # 🚨 优化1：改为生成 jpg 格式，减小体积与 IO 耗时
-            img_path = f"/tmp/{img_uuid}_{filename}.jpg"
-            
+
             if os.path.exists(pdf_path):
                 doc = fitz.open(pdf_path)
-                images = []
-                # 🚨 优化2：最多拼接 3 页，防止生成上万像素的无意义超长图撑爆显存或导致超时
-                max_pages = min(len(doc), 3) 
-                
+                max_pages = min(len(doc), 3)
+                page_texts = []
+
                 for page_num in range(max_pages):
-                    # 🚨 优化3：渲染倍率降为 1.2，在保证 OCR 字迹清晰的前提下大幅削减分辨率
-                    pix = doc.load_page(page_num).get_pixmap(matrix=fitz.Matrix(1.2, 1.2))
+                    page = doc.load_page(page_num)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
                     img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    images.append(img)
-                
-                if images:
-                    widths, heights = zip(*(i.size for i in images))
-                    total_height = sum(heights)
-                    max_width = max(widths)
-                    
-                    long_img = Image.new('RGB', (max_width, total_height), (255, 255, 255))
-                    
-                    y_offset = 0
-                    for im in images:
-                        long_img.paste(im, (0, y_offset))
-                        y_offset += im.size[1]
-                    
-                    # 以 JPG 格式并带一定压缩率保存
-                    long_img.save(img_path, "JPEG", quality=85)
-            
-            # 发送拼接好的多页长图给 S2
-            raw_text = await AIModelClient.call_vision_service(img_path)
+                    h, w = pix.height, pix.width
+
+                    # 获取带坐标的文本块，用于条带级精准兜底
+                    page_dict = page.get_text("dict")
+                    page_h_pdf = page.rect.height
+                    scale_y = h / page_h_pdf
+
+                    # 每页切3条，5%重叠防截断
+                    overlap = int(h * 0.05)
+                    strips = [
+                        (0, int(h * 0.35) + overlap),
+                        (int(h * 0.35) - overlap, int(h * 0.70) + overlap),
+                        (int(h * 0.70) - overlap, h),
+                    ]
+
+                    strip_texts = []
+                    for si, (y0, y1) in enumerate(strips):
+                        y0 = max(0, y0)
+                        y1 = min(h, y1)
+                        crop = img.crop((0, y0, w, y1))
+                        strip_path = f"/tmp/{img_uuid}_p{page_num}_s{si}_{filename}.jpg"
+                        crop.save(strip_path, "JPEG", quality=92)
+
+                        ocr = await AIModelClient.call_vision_service(strip_path)
+                        if os.path.exists(strip_path):
+                            os.remove(strip_path)
+
+                        if len(ocr.strip()) < 20:
+                            logger.info(f"[P{page_num}S{si}] OCR 摆烂({len(ocr)}字), PyMuPDF 精准兜底")
+                            # 按 y 坐标筛选该条带的文本块
+                            y0_pdf = y0 / scale_y
+                            y1_pdf = y1 / scale_y
+                            fallback_lines = []
+                            for block in page_dict.get("blocks", []):
+                                if block.get("type") != 0:
+                                    continue
+                                block_y = block["bbox"][1]
+                                if y0_pdf <= block_y <= y1_pdf:
+                                    for line in block.get("lines", []):
+                                        line_text = " ".join(s["text"] for s in line.get("spans", []))
+                                        fallback_lines.append(line_text)
+                            strip_texts.append("\n".join(fallback_lines) if fallback_lines else "")
+                        else:
+                            logger.info(f"[P{page_num}S{si}] OCR OK ({len(ocr)} 字)")
+                            strip_texts.append(ocr.strip())
+
+                    page_texts.append("\n".join(s for s in strip_texts if s))
+
+                raw_text = "\n\n".join(page_texts)
+
             parsed_results.append({"resume_id": filename, "raw_text": raw_text})
-            
-            # 阅后即焚
-            if os.path.exists(img_path): os.remove(img_path)
             task.update({"progress": int(((idx + 1) / len(recalled_filenames)) * 100)})
 
         # --- 漏斗 3: 逻辑精排 (S3 包揽抽取与评估大权) ---
@@ -225,14 +250,15 @@ async def upload_database(files: list[UploadFile] = File(...)):
             doc_ids.append(os.path.basename(pdf_path)) 
             
     if texts:
-        vector_tensor = S1Engine.vectorizer.encode(texts)
-        vectors_np = vector_tensor.cpu().numpy() if hasattr(vector_tensor, 'cpu') else vector_tensor.numpy()
-        S1Engine.faiss_engine.build_index(vectors_np, doc_ids)
-        try:
-            if hasattr(S1Engine.faiss_engine, 'save_index'):
-                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
-        except Exception as e:
-            logger.error(f"❌ FAISS 落盘失败: {e}")
+    # 🚀 换成专门的批量分块编码器，优雅承接分块特征和一览表
+        vectors_np, expanded_doc_ids = S1Engine.vectorizer.encode_resumes(texts, doc_ids)
+        if vectors_np is not None:
+            S1Engine.faiss_engine.build_index(vectors_np, expanded_doc_ids)
+            try:
+                if hasattr(S1Engine.faiss_engine, 'save_index'):
+                    S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+            except Exception as e:
+                logger.error(f"❌ FAISS 落盘失败: {e}")
 
     return {"code": 200, "msg": "入库完成", "data": {"batch_id": "BATCH_UPLOAD", "count": len(doc_ids)}}
 

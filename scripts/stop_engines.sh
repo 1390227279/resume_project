@@ -1,47 +1,31 @@
 #!/bin/bash
 # ==========================================
-# Nexus Core - 生产级引擎停止脚本 (stop.sh)
+# Nexus Core - 生产级引擎停止脚本
 # ==========================================
 
-PROJECT_ROOT=$(dirname $(dirname $(readlink -f $0)))
-cd $PROJECT_ROOT
-
-PID_DIR="run"
-S2_PID_FILE="$PID_DIR/s2_vision.pid"
-S3_PID_FILE="$PID_DIR/s3_decision.pid"
-
-echo "🚨 准备安全关闭 Nexus Core 双引擎..."
-
-# 优雅击杀函数
-stop_service() {
+stop_by_port() {
     local name=$1
-    local pid_file=$2
+    local port=$2
 
-    if [ -f "$pid_file" ]; then
-        local pid=$(cat "$pid_file")
-        # 检查这个 PID 是否真的还活着
-        if kill -0 $pid 2>/dev/null; then
-            echo "🛑 正在向 $name (PID: $pid) 发送停止信号..."
-            kill $pid  # 发送 SIGTERM 信号，让 Python 脚本有机会执行清理逻辑
-            
-            # 轮询等待进程真正死亡，防止僵尸进程
-            while kill -0 $pid 2>/dev/null; do
-                sleep 1
-            done
-            echo "   [成功] $name 已安全关闭。"
-        else
-            echo "⚠️ $name 的进程已不在运行，可能之前已崩溃。"
-        fi
-        # 进程死了，清理遗留的 PID 文件
-        rm -f "$pid_file"
+    if fuser $port/tcp >/dev/null 2>&1; then
+        echo "🛑 正在关闭 $name (端口: $port)..."
+        fuser -k $port/tcp 2>/dev/null
+        sleep 1
+        echo "   [成功] $name 已关闭。"
     else
-        echo "ℹ️ $name 未运行 (找不到运行记录)。"
+        echo "ℹ️ $name 未运行 (端口 $port 无进程)。"
     fi
 }
 
-stop_service "Stage 2 视觉大脑" "$S2_PID_FILE"
-stop_service "Stage 3 决策大脑" "$S3_PID_FILE"
+echo "🚨 准备安全关闭 Nexus Core 全链路服务..."
+
+stop_by_port "Stage 2 视觉引擎" 8002
+stop_by_port "Stage 3 决策大脑" 8001
+stop_by_port "主网关 API"    8000
+
+echo "🐳 关闭 Ollama Docker 容器..."
+docker stop ollama_s2 2>/dev/null || true
 
 echo "=========================================="
-echo "✅ 所有相关 AI 引擎已彻底清理完毕！显存已释放。"
+echo "✅ 所有服务已彻底清理完毕！"
 echo "=========================================="
