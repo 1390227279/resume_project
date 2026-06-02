@@ -136,7 +136,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             task.update({"progress": int(((idx + 1) / len(recalled_filenames)) * 100)})
 
         # --- 漏斗 3: 逻辑精排 (S3 包揽抽取与评估大权) ---
-        task.update({"stage": 3, "progress": 0, "msg": "Qwen-14B 联合抽取与推演中..."})
+        task.update({"stage": 3, "progress": 0, "msg": "Qwen-7B 联合抽取与推演中..."})
         for idx, item in enumerate(parsed_results):
             s3_output = await AIModelClient.call_decision_service(jd_text, item["raw_text"])
             
