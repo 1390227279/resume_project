@@ -4,8 +4,11 @@
 # 简历筛选系统：一键启动微服务集群
 # ==============================================================================
 
-# 强制将当前工作目录加入 Python 环境变量，防止由于跨目录导致的 ModuleNotFoundError
-export PYTHONPATH=$PWD:$PYTHONPATH
+# 强制切换到项目根目录，防止在 scripts/ 下运行时路径错乱
+PROJECT_ROOT=$(dirname $(dirname $(readlink -f $0)))
+cd $PROJECT_ROOT
+
+export PYTHONPATH=$PROJECT_ROOT:$PYTHONPATH
 
 # 1. 确保日志目录存在
 mkdir -p logs
@@ -33,13 +36,18 @@ fuser -k -9 8001/tcp 2>/dev/null
 fuser -k -9 8002/tcp 2>/dev/null
 sleep 2
 
+# 2.5 确保 Ollama Docker 运行
+log_info "🐳 [0/3] 检查并启动 Ollama Docker (deepseek-ocr)..."
+docker start ollama_s2 2>/dev/null || true
+sleep 2
+
 # 3. 启动 S3 决策大脑 (监听 8001 端口, 占用 GPU-1)
 log_info "🧠 [1/3] 正在后台启动 S3 决策大脑..."
 nohup python src/stage3_decision/decision_agent.py > logs/s3_server.log 2>&1 &
 
 # 4. 启动 S2 视觉引擎 (监听 8002 端口, 占用 GPU-0)
 log_info "👁️ [2/3] 正在后台启动 S2 视觉引擎..."
-nohup python src/stage2_vision/vlm_inference.py > logs/s2_server.log 2>&1 &
+nohup python src/stage2_vision/vlm_server.py > logs/s2_server.log 2>&1 &
 
 # 5. 启动主网关 API (监听 8000 端口)
 # 修复：主网关文件位于 src 目录下，使用 src.main:app 启动
