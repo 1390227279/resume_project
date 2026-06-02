@@ -1,32 +1,60 @@
-# 🚀 Nexus Core - 智能简历筛选与解析系统
+# 🚀 Nexus Core — 智能简历筛选与解析系统
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)
-![Architecture](https://img.shields.io/badge/Architecture-Dual_Core-red.svg)
+![Docker](https://img.shields.io/badge/Docker-ollama-blue.svg)
 
-Nexus Core 是一个基于多模态大模型与 RAG（检索增强生成）架构的企业级高效简历筛选系统。系统彻底摒弃了传统的正则表达式解析，首创"纯净 OCR 视觉提取 + LLM 逻辑决策"的双核解耦微服务架构，实现对复杂排版简历的无损结构化抽取与多维度智能评估。
+Nexus Core 是一个基于大模型的智能简历筛选系统，采用 **RAG 语义召回 + 视觉 OCR + LLM 决策** 三阶段漏斗式流水线架构。
 
 ## ✨ 核心特性
 
-- **🧠 视逻双核解耦**: S2 (DeepSeek-VL) 作为纯粹的视网膜引擎（8002端口）专注于无损 OCR 文本提取；S3 (Qwen-7B) 作为决策大脑（8001端口）利用长上下文能力，在一个 Prompt 中同时执行深度的 JSON 结构化抽取与多维度能力推演。
-- **⚡ 异步非阻塞流水线**: 基于 FastAPI 原生的 `BackgroundTasks` 搭建轻量级异步调度，配合高内聚的组件级容错，全面释放多卡 GPU 的并发算力。
-- **🌊 SSE 实时流式交互**: 打通前后端流式通信管道，支持颗粒度状态实时推送（向量检索中 → 视觉 OCR 中 → 联合推演中 → 评估完成），彻底告别前端长轮询和白屏等待。
-- **🛡️ 强类型清洗护盾**: 在主网关（8000端口）入库前物理植入了基于 Pydantic 的属性保底与动态类型对齐机制，死守程序底线，完美兼容大模型的输出幻觉。
-- **🔍 语义级向量召回 (RAG)**: 融合 BGE-small-zh-v1.5 与 FAISS 向量数据库，通过计算职位描述 (JD) 与简历的高维特征向量余弦相似度，实现毫秒级的粗排召回漏斗。
+- **🧠 三阶段流水线**: S1 向量召回 (BGE + FAISS) → S2 视觉 OCR (Ollama DeepSeek-OCR) → S3 决策评估 (Qwen-7B)
+- **🖼️ 条带级 OCR + 兜底**: 长图切条带发送 Ollama，OCR 失败时自动回退 PyMuPDF 按坐标精准补字
+- **📐 滑动窗口分块 + Max-Pooling**: BGE 512 token 限制下，长简历重叠滑窗切片，检索时同简历多块取最高分，防止单人多块霸榜
+- **⚡ 异步并行流水线**: S3 阶段 asyncio.gather 同时评估全部候选人，整体耗时 ≈ 最慢单份
+- **🌊 SSE 流式推送**: 前端实时获取进度（向量检索 → OCR 中 → 推演中 → 完成），无白屏等待
+- **🛡️ Pydantic 类型清洗**: 入库前强制类型对齐，兼容大模型输出幻觉
 
-## 🏗️ 目录结构
+## 🏗️ 架构概览
+
+```text
+HR 提交 JD
+    │
+    ▼
+┌─────────────────────────┐
+│ S1 主网关 (8000)         │  BGE-small-zh-v1.5 + FAISS GPU 索引
+│                         │  向量召回 + 滑动窗口 Max-Pooling 去重
+└────────┬────────────────┘
+         │ Top-K 简历 ID 列表
+         ▼
+┌─────────────────────────┐
+│ S2 视觉引擎 (8002)       │  Ollama Docker (deepseek-ocr)
+│                         │  PDF → 条带图片 → Markdown 文本
+│                         │  含 PyMuPDF 精准兜底
+└────────┬────────────────┘
+         │ 简历纯文本
+         ▼
+┌─────────────────────────┐
+│ S3 决策大脑 (8001)       │  Qwen2.5-7B-Instruct 本地推理
+│                         │  信息抽取 + 六维雷达评估 → JSON
+└────────┬────────────────┘
+         │
+         ▼
+   排序结果 (SSE 推送前端)
+```
+
+## 📁 目录结构
 
 ```text
 .
-├── configs/                 # 系统提示词与硬件环境配置文件
-├── models/                  # 大模型权重及本地基建 (本地忽略)
-├── scripts/                 # 集群一键启停、GPU监控与环境初始化脚本
-└── src/                     # 核心源码
-    ├── api/                 # S1 主网关路由、契约定义与微服务 Client
-    ├── stage1_recall/       # 向量检索层 (BGE + FAISS 粗排召回)
-    ├── stage2_vision/       # 视觉抽取层 (DeepSeek-VL 纯 OCR 引擎)
-    └── stage3_decision/     # 语言逻辑层 (Qwen-7B 联合结构化与打分)
-
+├── configs/                 # YAML 配置（硬件分配、Prompt 模板）
+├── scripts/                 # 一键启动/停止、GPU 检测、模型下载、OCR 调试
+├── src/
+│   ├── api/                 # S1 主网关 (FastAPI + SSE + Pydantic)
+│   ├── stage1_recall/       # 向量检索层 (BGE + FAISS + 滑动窗口)
+│   ├── stage2_vision/       # 视觉 OCR 层 (Ollama Docker 调用)
+│   └── stage3_decision/     # 逻辑决策层 (Qwen-7B 联合抽取+评估)
+└── DEVELOPMENT.md           # 团队开发手册
 ```
 
 ## 🚀 快速启动
@@ -34,19 +62,72 @@ Nexus Core 是一个基于多模态大模型与 RAG（检索增强生成）架�
 ### 环境要求
 
 - Python 3.10+
-- CUDA 11.8+ (GPU 推理)
-- 16GB+ GPU 显存 (推荐 24GB)
-- 8GB+ 系统内存
+- Docker（运行 Ollama OCR 容器）
+- NVIDIA GPU 16GB+ 显存（S3 Qwen-7B 本地推理）
+- 16GB+ 系统内存
 
 ### 环境准备
 
 ```bash
-# 创建虚拟环境
-conda create -n resume_ai python=3.10
+# 1. 创建虚拟环境
+conda create -n resume_ai python=3.10 -y
 conda activate resume_ai
 
-# 安装依赖
+# 2. 安装依赖
 pip install -r requirements.txt
 
-# 下载模型权重 (需内网访问或手动放置)
-# 将 DeepSeek-VL 与 Qwen-7B 权重放入 models/ 目录
+# 3. 下载模型（需要网络）
+python scripts/download_models.py   # BGE 向量模型 (~400MB)
+python scripts/download_qwen.py     # Qwen2.5-7B (~15GB)
+
+# 4. 启动 Ollama Docker（S2 引擎）
+docker pull ollama/ollama
+docker run -d --name ollama_s2 -p 11434:11434 ollama/ollama
+docker exec ollama_s2 ollama pull deepseek-ocr
+```
+
+### 启动服务
+
+```bash
+# 开发模式（前台 + 热重载，Ctrl+C 一键停止）
+bash scripts/start_all.sh --dev
+
+# 生产模式（后台运行）
+bash scripts/start_all.sh
+
+# 停止
+bash scripts/stop_engines.sh
+```
+
+### 使用流程
+
+```bash
+# 1. 上传简历 PDF 入库
+curl -X POST http://localhost:8000/api/v1/database/upload \
+  -F "files=@/path/to/resume.pdf"
+
+# 2. 提交评估任务
+curl -X POST http://localhost:8000/api/v1/task/submit \
+  -H "Content-Type: application/json" \
+  -d '{"jd_text": "后端工程师，精通Python和FastAPI", "target_count": 5}'
+
+# 3. 获取结果（替换 TASK_ID）
+curl http://localhost:8000/api/v1/task/result/TASK_ID
+```
+
+## 📊 模型清单
+
+| 阶段 | 模型 | 部署方式 | 大小 |
+|------|------|----------|------|
+| S1 向量化 | BGE-small-zh-v1.5 | 本地 GPU | ~400MB |
+| S2 OCR | DeepSeek-OCR | Ollama Docker | ~3GB |
+| S3 决策 | Qwen2.5-7B-Instruct | 本地 GPU | ~15GB |
+
+## 🔧 开发
+
+详见 [DEVELOPMENT.md](./DEVELOPMENT.md)
+
+- API 接口速查
+- 日志与调试指南
+- OCR 诊断工具 (`python scripts/debug_ocr.py`)
+- 常见问题 (FAQ)

@@ -9,6 +9,7 @@ from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any
+from contextlib import asynccontextmanager
 
 from src.utils.logger import logger
 from src.utils.gpu_monitor import VRAMMonitor
@@ -19,25 +20,25 @@ from src.stage1_recall.extractor import PDFExtractor
 from src.stage1_recall.vectorizer import ResumeVectorizer
 from src.stage1_recall.faiss_engine import FAISSEngine
 
-app = FastAPI(title="Nexus Core API")
+app = FastAPI(title="Nexus Core API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
-FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin") 
+FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
 
 class S1Engine:
     extractor = None
     vectorizer = None
     faiss_engine = None
 
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     logger.info("🚀 [主网关] 正在装载 Stage 1 算力防火墙...")
     S1Engine.extractor = PDFExtractor()
     S1Engine.vectorizer = ResumeVectorizer()
     S1Engine.faiss_engine = FAISSEngine(dimension=512, use_gpu=True)
-    
+
     try:
         if hasattr(S1Engine.faiss_engine, 'load_index') and os.path.exists(FAISS_INDEX_PATH):
             S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
@@ -46,8 +47,10 @@ async def startup_event():
             logger.info("ℹ️  [主网关] 底层暂未实现持久化或无历史库，使用纯内存模式。")
     except Exception as e:
         logger.error(f"❌ [主网关] 恢复 FAISS 索引失败: {e}")
-        
+
     logger.info("✅ [主网关] 引擎就绪！")
+    yield
+    logger.info("🛑 [主网关] 正在关闭...")
 
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
@@ -137,19 +140,31 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
 
         # --- 漏斗 3: 逻辑精排 (S3 包揽抽取与评估大权) ---
         task.update({"stage": 3, "progress": 0, "msg": "Qwen-7B 联合抽取与推演中..."})
-        for idx, item in enumerate(parsed_results):
+
+        # 🚀 并行化：asyncio.gather 同时向 S3 发起全部请求，流水线吞吐提升 N 倍
+        async def evaluate_one(item):
             s3_output = await AIModelClient.call_decision_service(jd_text, item["raw_text"])
-            
+            return item["resume_id"], s3_output
+
+        s3_coros = [evaluate_one(item) for item in parsed_results]
+        s3_results = await asyncio.gather(*s3_coros, return_exceptions=True)
+
+        for idx, result in enumerate(s3_results):
+            if isinstance(result, Exception) or result is None:
+                logger.error(f"[S3 并行请求失败] idx={idx}: {result}")
+                continue
+            resume_id, s3_output = result
+
             ai_eval = s3_output.get("ai_evaluation", {})
             parsed_res = s3_output.get("parsed_resume", {})
-            
+
             # 防崩溃护盾：大模型输出空字符串或类型错误时的全方位清洗
             if isinstance(ai_eval, dict):
                 try:
                     ai_eval["overall_score"] = int(ai_eval.get("overall_score", 60))
                 except (ValueError, TypeError):
                     ai_eval["overall_score"] = 60
-                
+
                 radar = ai_eval.get("radar_dimensions", {})
                 if isinstance(radar, dict):
                     dims = ["technical", "experience", "education", "communication", "leadership", "stability"]
@@ -173,7 +188,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         parsed_res[list_field] = []
             
             candidate = CandidateData(
-                resume_id=item["resume_id"], 
+                resume_id=resume_id,
                 ai_evaluation=ai_eval, 
                 parsed_resume=parsed_res 
             )

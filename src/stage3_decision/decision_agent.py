@@ -4,13 +4,32 @@ import json
 import re
 import os
 import yaml
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from pydantic import BaseModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from src.utils.logger import setup_logger
 
 logger = setup_logger(name="S3_Decision", filename="s3.log")
-app = FastAPI(title="Stage 3: Decision Agent (IE & CoT Mode)")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info(f"🚀 [Decision Agent] 正在将决策大模型载入 {ModelEngine.device} 显存...")
+    model_path = os.path.join(PROJECT_ROOT, "models", ModelEngine.model_name)
+
+    ModelEngine.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    ModelEngine.model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        torch_dtype=torch.float16,
+        device_map=ModelEngine.device,
+        trust_remote_code=True
+    ).eval()
+
+    logger.info("✅ [Decision Agent] 架构升级：已开启【大模型信息抽取(IE) + 逻辑推演】双核模式！")
+    yield
+    logger.info("🛑 [Decision Agent] 正在释放显存...")
+
+app = FastAPI(title="Stage 3: Decision Agent (IE & CoT Mode)", lifespan=lifespan)
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -30,25 +49,29 @@ class ModelEngine:
     device = system_config.get("hardware", {}).get("device", "cuda:1")
     model_name = system_config.get("model", {}).get("name", "qwen-7b-chat")
 
-@app.on_event("startup")
-async def load_model():
-    logger.info(f"🚀 [Decision Agent] 正在将决策大模型载入 {ModelEngine.device} 显存...")
-    model_path = os.path.join(PROJECT_ROOT, "models", ModelEngine.model_name)
-    
-    ModelEngine.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    ModelEngine.model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        torch_dtype=torch.float16,
-        device_map=ModelEngine.device,
-        trust_remote_code=True
-    ).eval()
-    
-    logger.info("✅ [Decision Agent] 架构升级：已开启【大模型信息抽取(IE) + 逻辑推演】双核模式！")
-
 # 🚨 契约修改：网关现在直接传原始文本过来，不再传 dict
 class EvaluateRequest(BaseModel):
     jd_text: str
-    resume_text: str  
+    resume_text: str
+
+@staticmethod
+def _extract_json(text: str) -> str:
+    """括号深度计数法：从字符串中定位第一个完整 JSON 对象，处理嵌套结构"""
+    # 先尝试去掉 markdown 代码块包裹
+    if "```" in text:
+        text = re.sub(r'```(?:json)?\s*|\s*```', '', text)
+    start = text.find('{')
+    if start == -1:
+        return ""
+    depth = 0
+    for i, ch in enumerate(text[start:], start):
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return ""
 
 @app.post("/v1/evaluate")
 async def evaluate_candidate(req: EvaluateRequest):
@@ -103,13 +126,10 @@ async def evaluate_candidate(req: EvaluateRequest):
         ]
         response = ModelEngine.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
         
-        # 使用完美的正则提取合并后的巨型 JSON
-        json_match = re.search(r'(?:`{3})(?:json)?\s*(\{.*?\})\s*(?:`{3})', response, re.DOTALL | re.IGNORECASE)
-        if json_match:
-            json_str = json_match.group(1)
-        else:
-            json_str = re.search(r'\{.*\}', response, re.DOTALL).group()
-            
+        # 从模型输出中提取 JSON —— 用括号深度计数法匹配最外层 {}，稳健处理嵌套
+        json_str = cls._extract_json(response)
+        if not json_str:
+            raise ValueError("无法从模型输出中定位 JSON")
         final_data = json.loads(json_str)
         return {"code": 200, "data": final_data}
         
