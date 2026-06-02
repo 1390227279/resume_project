@@ -31,7 +31,7 @@ def download_bge_model():
         print(f"\n✅ 模型已成功下载并落盘至 {model_dir}！")
         print("🔐 【合规检查】完全私有化准备就绪，后续断网即可运行。")
     except Exception as e:
-        print(f"\n❌ 下载失败，错误信息: {e}") .
+        print(f"\n❌ 下载失败，错误信息: {e}")
 
 if __name__ == "__main__":
     # 确保 models 目录存在

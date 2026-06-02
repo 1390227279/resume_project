@@ -21,3 +21,15 @@ paths:
   raw_resumes_dir: "./data/raw_resumes"
   vector_db_dir: "./data/vector_db"
   logs_dir: "./logs"
+
+# ── S3 决策引擎配置 ────────────────────────────────────
+hardware:
+  device: "cuda:1"
+
+model:
+  name: "qwen-7b-chat"
+
+# ── 微服务端口配置 ────────────────────────────────────
+server:
+  port: 8001
+  vision_port: 8002
