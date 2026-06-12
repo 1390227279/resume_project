@@ -144,5 +144,3 @@ websockets==16.0
 wrapt==2.1.2
 xformers==0.0.26.post1
 yarl==1.23.0
-torchvision==0.21.0 
-torchaudio==2.6.0

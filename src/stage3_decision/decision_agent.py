@@ -54,7 +54,6 @@ class EvaluateRequest(BaseModel):
     jd_text: str
     resume_text: str
 
-@staticmethod
 def _extract_json(text: str) -> str:
     """括号深度计数法：从字符串中定位第一个完整 JSON 对象，处理嵌套结构"""
     # 先尝试去掉 markdown 代码块包裹
@@ -127,7 +126,7 @@ async def evaluate_candidate(req: EvaluateRequest):
         response = ModelEngine.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
         
         # 从模型输出中提取 JSON —— 用括号深度计数法匹配最外层 {}，稳健处理嵌套
-        json_str = cls._extract_json(response)
+        json_str = _extract_json(response)
         if not json_str:
             raise ValueError("无法从模型输出中定位 JSON")
         final_data = json.loads(json_str)
