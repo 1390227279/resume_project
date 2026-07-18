@@ -1,13 +1,18 @@
 import uvicorn
 import torch
 import json
-import re
 import os
 import yaml
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from src.api.model_contract import (
+    extract_first_json_object,
+    validate_ai_evaluation_output,
+    validate_parsed_resume_output,
+)
+from src.api.schemas import ParsedResumeSchema
 from src.utils.logger import setup_logger
 
 logger = setup_logger(name="S3_Decision", filename="s3.log")
@@ -52,25 +57,14 @@ class ModelEngine:
 # 🚨 契约修改：网关现在直接传原始文本过来，不再传 dict
 class EvaluateRequest(BaseModel):
     jd_text: str
-    resume_text: str
+    resume_text: str = ""
+    parsed_resume: ParsedResumeSchema | None = None
 
-def _extract_json(text: str) -> str:
-    """括号深度计数法：从字符串中定位第一个完整 JSON 对象，处理嵌套结构"""
-    # 先尝试去掉 markdown 代码块包裹
-    if "```" in text:
-        text = re.sub(r'```(?:json)?\s*|\s*```', '', text)
-    start = text.find('{')
-    if start == -1:
-        return ""
-    depth = 0
-    for i, ch in enumerate(text[start:], start):
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                return text[start:i + 1]
-    return ""
+    @model_validator(mode="after")
+    def require_resume_content(self):
+        if self.parsed_resume is None and not self.resume_text.strip():
+            raise ValueError("简历文本和结构化简历不能同时为空")
+        return self
 
 @app.post("/v1/evaluate")
 async def evaluate_candidate(req: EvaluateRequest):
@@ -101,7 +95,23 @@ async def evaluate_candidate(req: EvaluateRequest):
 }
 注意：必须严格输出合法且包含这两个主键的 JSON！如果简历中确实没有某项内容，请填入空字符串或空列表。"""
     
-    user_prompt = f"【岗位需求】\n{req.jd_text}\n\n【候选人简历原始文本】\n{req.resume_text}\n\n请开始抽取与推演，并输出严格的 JSON："
+    if req.parsed_resume is not None:
+        system_prompt = """你是一个严谨的 HR 专家和技术面试官。
+输入已经是通过 Schema 校验的结构化简历，你只负责根据岗位需求评分，不得改写简历事实。
+严格返回包含 ai_evaluation 的 JSON，分数必须是 0 至 100 的整数，不得包含 Markdown 或解释文字。
+ai_evaluation 必须包含 overall_score、radar_dimensions、pros、cons、advice；
+radar_dimensions 必须包含 technical、experience、education、communication、leadership、stability。"""
+        structured_resume = json.dumps(
+            req.parsed_resume.model_dump(),
+            ensure_ascii=False,
+        )
+        user_prompt = (
+            f"【岗位需求】\n{req.jd_text}\n\n"
+            f"【结构化简历】\n{structured_resume}\n\n"
+            "请只输出 ai_evaluation JSON："
+        )
+    else:
+        user_prompt = f"【岗位需求】\n{req.jd_text}\n\n【候选人简历原始文本】\n{req.resume_text}\n\n请开始抽取与推演，并输出严格的 JSON："
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -126,10 +136,23 @@ async def evaluate_candidate(req: EvaluateRequest):
         response = ModelEngine.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
         
         # 从模型输出中提取 JSON —— 用括号深度计数法匹配最外层 {}，稳健处理嵌套
-        json_str = _extract_json(response)
-        if not json_str:
+        model_data = extract_first_json_object(response)
+        if model_data is None:
             raise ValueError("无法从模型输出中定位 JSON")
-        final_data = json.loads(json_str)
+        if req.parsed_resume is not None:
+            evaluation_data = model_data.get("ai_evaluation", model_data)
+            final_data = {
+                "ai_evaluation": validate_ai_evaluation_output(evaluation_data)
+            }
+        else:
+            final_data = {
+                "parsed_resume": validate_parsed_resume_output(
+                    model_data.get("parsed_resume")
+                ),
+                "ai_evaluation": validate_ai_evaluation_output(
+                    model_data.get("ai_evaluation")
+                ),
+            }
         return {"code": 200, "data": final_data}
         
     except Exception as e:

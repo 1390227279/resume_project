@@ -23,6 +23,11 @@ from src.api.api_contract import (
     http_error_response,
     validation_error_response,
 )
+from src.api.model_contract import (
+    QWEN_FALLBACK_SOURCE,
+    S2ExtractionResult,
+    combine_s2_results,
+)
 from src.api.schemas import TaskSubmitRequest, CandidateData
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
 from src.api.system_status import collect_service_status
@@ -41,6 +46,7 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
+RESUME_SOURCE_FILENAMES: Dict[str, str] = {}
 S1_ENGINE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
@@ -184,16 +190,18 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         task.update({"progress": 100})
         
         # --- 漏斗 2: 视觉提取 (处理多页长图) ---
-        task.update({"stage": 2, "progress": 0, "msg": "DeepSeek-VL 极速 OCR 中..."})
+        task.update({"stage": 2, "progress": 0, "msg": "DeepSeek-OCR 简历解析中..."})
         parsed_results = []
         for idx, filename in enumerate(recalled_filenames):
             pdf_path = os.path.join(RAW_RESUME_DIR, filename)
             img_uuid = uuid.uuid4().hex[:8]
+            resume_parts = []
 
-            if os.path.exists(pdf_path):
-                doc = fitz.open(pdf_path)
+            if not os.path.exists(pdf_path):
+                raise FileNotFoundError("召回的简历文件不存在")
+
+            with fitz.open(pdf_path) as doc:
                 max_pages = min(len(doc), 3)
-                page_texts = []
 
                 for page_num in range(max_pages):
                     page = doc.load_page(page_num)
@@ -214,7 +222,6 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         (int(h * 0.70) - overlap, h),
                     ]
 
-                    strip_texts = []
                     for si, (y0, y1) in enumerate(strips):
                         y0 = max(0, y0)
                         y1 = min(h, y1)
@@ -223,13 +230,18 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         crop.save(strip_path, "JPEG", quality=92)
 
                         try:
-                            ocr = await AIModelClient.call_vision_service(strip_path)
+                            extraction = await AIModelClient.call_vision_service(strip_path)
                         finally:
                             if os.path.exists(strip_path):
                                 os.remove(strip_path)
 
-                        if len(ocr.strip()) < 20:
-                            logger.info(f"[P{page_num}S{si}] OCR 摆烂({len(ocr)}字), PyMuPDF 精准兜底")
+                        if (
+                            extraction.parsed_resume is None
+                            and len(extraction.raw_text.strip()) < 20
+                        ):
+                            logger.info(
+                                f"[P{page_num}S{si}] OCR 文本过短, PyMuPDF 精准兜底"
+                            )
                             # 按 y 坐标筛选该条带的文本块
                             y0_pdf = y0 / scale_y
                             y1_pdf = y1 / scale_y
@@ -240,27 +252,48 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                                 block_y = block["bbox"][1]
                                 if y0_pdf <= block_y <= y1_pdf:
                                     for line in block.get("lines", []):
-                                        line_text = " ".join(s["text"] for s in line.get("spans", []))
+                                        line_text = " ".join(
+                                            span["text"]
+                                            for span in line.get("spans", [])
+                                        )
                                         fallback_lines.append(line_text)
-                            strip_texts.append("\n".join(fallback_lines) if fallback_lines else "")
+                            extraction = S2ExtractionResult(
+                                parse_source=QWEN_FALLBACK_SOURCE,
+                                raw_text="\n".join(fallback_lines),
+                            )
+                        elif extraction.parsed_resume is not None:
+                            logger.info(f"[P{page_num}S{si}] 直接 JSON 校验通过")
                         else:
-                            logger.info(f"[P{page_num}S{si}] OCR OK ({len(ocr)} 字)")
-                            strip_texts.append(ocr.strip())
+                            logger.info(
+                                f"[P{page_num}S{si}] OCR 文本完成 "
+                                f"(text_length={len(extraction.raw_text)})"
+                            )
 
-                    page_texts.append("\n".join(s for s in strip_texts if s))
+                        resume_parts.append(extraction)
 
-                raw_text = "\n\n".join(page_texts)
-
-            parsed_results.append({"resume_id": filename, "raw_text": raw_text})
+            combined = combine_s2_results(resume_parts)
+            parsed_results.append(
+                {
+                    "resume_id": filename,
+                    "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
+                    "raw_text": combined.raw_text,
+                    "parsed_resume": combined.parsed_resume,
+                    "parse_source": combined.parse_source,
+                }
+            )
             task.update({"progress": int(((idx + 1) / len(recalled_filenames)) * 100)})
 
-        # --- 漏斗 3: 逻辑精排 (S3 包揽抽取与评估大权) ---
-        task.update({"stage": 3, "progress": 0, "msg": "Qwen-7B 联合抽取与推演中..."})
+        # --- 漏斗 3: 逻辑精排 (直接 JSON 只评估，其他路径联合抽取) ---
+        task.update({"stage": 3, "progress": 0, "msg": "Qwen-7B 结构校验与评估中..."})
 
         # 🚀 并行化：asyncio.gather 同时向 S3 发起全部请求，流水线吞吐提升 N 倍
         async def evaluate_one(item):
-            s3_output = await AIModelClient.call_decision_service(jd_text, item["raw_text"])
-            return item["resume_id"], s3_output
+            s3_output = await AIModelClient.call_decision_service(
+                jd_text,
+                item["raw_text"],
+                parsed_resume=item["parsed_resume"],
+            )
+            return item, s3_output
 
         s3_coros = [evaluate_one(item) for item in parsed_results]
         s3_results = await asyncio.gather(*s3_coros, return_exceptions=True)
@@ -274,10 +307,10 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 raise result
             if result is None:
                 raise AIModelServiceError("决策模型服务未返回结果")
-            resume_id, s3_output = result
+            item, s3_output = result
 
             ai_eval = s3_output.get("ai_evaluation", {})
-            parsed_res = s3_output.get("parsed_resume", {})
+            parsed_res = item["parsed_resume"] or s3_output.get("parsed_resume", {})
 
             # 防崩溃护盾：大模型输出空字符串或类型错误时的全方位清洗
             if isinstance(ai_eval, dict):
@@ -309,7 +342,9 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         parsed_res[list_field] = []
             
             candidate = CandidateData(
-                resume_id=resume_id,
+                resume_id=item["resume_id"],
+                source_filename=item["source_filename"],
+                parse_source=item["parse_source"],
                 ai_evaluation=ai_eval, 
                 parsed_resume=parsed_res 
             )
@@ -668,6 +703,9 @@ async def upload_database(
                 max_size_bytes=MAX_FILE_SIZE_BYTES,
             )
             seen_filenames.add(normalized_filename)
+            RESUME_SOURCE_FILENAMES[
+                saved_upload.internal_filename
+            ] = saved_upload.source_filename
             saved_uploads.append(saved_upload)
         except UploadValidationError as e:
             rejected.append({"filename": display_filename, "reason": e.reason})

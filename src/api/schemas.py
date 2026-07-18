@@ -1,5 +1,6 @@
+from typing import Literal, List
+
 from pydantic import BaseModel, Field, field_validator
-from typing import List, Optional, Dict, Any
 
 # ==========================================
 # 1. 前端输入请求模型
@@ -72,5 +73,7 @@ class AIEvaluationSchema(BaseModel):
 # ==========================================
 class CandidateData(BaseModel):
     resume_id: str
+    source_filename: str
+    parse_source: Literal["deepseek_direct_json", "qwen_fallback"]
     ai_evaluation: AIEvaluationSchema
     parsed_resume: ParsedResumeSchema

@@ -11,6 +11,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from src.api.model_contract import normalize_s2_output
 from src.utils.logger import setup_logger
 from src.stage2_vision.vlm_inference import extract_single_page_b64
 
@@ -45,7 +46,7 @@ async def extract_resume(req: ExtractRequest):
     logger.info(f"接收图片, 开始 OCR 推理: image_id={image_id}")
 
     try:
-        clean_text = await extract_single_page_b64(img_b64)
+        model_output = await extract_single_page_b64(img_b64)
     except Exception as e:
         logger.error(
             f"OCR 推理失败: image_id={image_id}, "
@@ -54,9 +55,17 @@ async def extract_resume(req: ExtractRequest):
         raise HTTPException(status_code=500, detail="OCR 推理失败")
 
     logger.info(
-        f"OCR 完成: image_id={image_id}, text_length={len(clean_text)}"
+        f"OCR 完成: image_id={image_id}, output_length={len(model_output)}"
     )
-    return {"code": 200, "data": clean_text}
+    extraction = normalize_s2_output(model_output)
+    return {
+        "code": 200,
+        "data": {
+            "parse_source": extraction.parse_source,
+            "raw_text": extraction.raw_text,
+            "parsed_resume": extraction.parsed_resume,
+        },
+    }
 
 
 if __name__ == "__main__":

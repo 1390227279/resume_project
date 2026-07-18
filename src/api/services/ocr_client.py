@@ -1,5 +1,8 @@
+from typing import Any
+
 import httpx
-import json
+
+from src.api.model_contract import S2ExtractionResult, normalize_s2_output
 from src.utils.logger import logger
 
 
@@ -20,9 +23,9 @@ class AIModelClient:
     S3_DECISION_URL = "http://127.0.0.1:8001/v1/evaluate"
 
     @classmethod
-    async def call_vision_service(cls, image_path: str) -> str:
+    async def call_vision_service(cls, image_path: str) -> S2ExtractionResult:
         """
-        🚀 职责变更：S2 现在纯粹作为 OCR 引擎，只负责提取纯文本。
+        兼容 S2 纯文本和直接 JSON 响应，统一转成内部解析结果。
         """
         logger.info("👉 [通信兵] 正向 8002 端口发送内部图片")
         payload = {"image_path": image_path}
@@ -34,10 +37,7 @@ class AIModelClient:
 
                 data = result.get("data")
                 if result.get("code") == 200 and data is not None:
-                    # 兼容：如果 S2 头铁还是返回了 JSON，转成纯文本。如果是文本直接返回。
-                    if isinstance(data, dict):
-                        return json.dumps(data, ensure_ascii=False)
-                    return str(data)
+                    return normalize_s2_output(data)
                 logger.error(f"[S2 业务失败] code={result.get('code')}")
                 raise AIModelServiceError(
                     "OCR 服务返回失败",
@@ -66,15 +66,22 @@ class AIModelClient:
             ) from e
 
     @classmethod
-    async def call_decision_service(cls, jd_text: str, resume_text: str) -> dict:
+    async def call_decision_service(
+        cls,
+        jd_text: str,
+        resume_text: str,
+        parsed_resume: dict[str, Any] | None = None,
+    ) -> dict:
         """
-        🚀 职责变更：将纯文本发给 S3，接收 S3 返回的 [结构化简历 + 评估打分] 综合体。
+        直接 JSON 路径发送 ParsedResume + JD；回退路径发送 OCR 文本 + JD。
         """
-        logger.info("👉 [通信兵] 正在呼叫 8001 端口，让 S3 大脑进行【信息抽取 + 深度评估】双线作业...")
+        operation = "深度评估" if parsed_resume is not None else "信息抽取 + 深度评估"
+        logger.info(f"👉 [通信兵] 正在呼叫 8001 端口执行 {operation}")
         
         payload = {
             "jd_text": jd_text,
-            "resume_text": resume_text  # 契约已改为直接发送字符串
+            "resume_text": resume_text,
+            "parsed_resume": parsed_resume,
         }
         
         try:

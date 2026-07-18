@@ -15,6 +15,16 @@ from src.utils.logger import setup_logger
 logger = setup_logger(name="S2_Inference", filename="s2_inference.log")
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
+DIRECT_JSON_PROMPT = """Extract the resume into JSON.
+Return only one JSON object with exactly these top-level fields:
+{
+  "basics": {"name": "", "label": "", "email": "", "phone": ""},
+  "education": [{"institution": "", "area": "", "studyType": "", "startDate": "", "endDate": ""}],
+  "work": [{"name": "", "position": "", "startDate": "", "endDate": "", "summary": ""}],
+  "skills": [{"name": "", "keywords": []}]
+}
+Use empty strings or empty arrays for missing facts. Never guess missing information.
+Do not return Markdown fences or explanatory text."""
 
 
 async def extract_single_page_b64(img_b64: str) -> str:
@@ -23,7 +33,7 @@ async def extract_single_page_b64(img_b64: str) -> str:
     """
     payload = {
         "model": "deepseek-ocr",
-        "prompt": "<|grounding|>Convert the document to markdown.",
+        "prompt": DIRECT_JSON_PROMPT,
         "images": [img_b64],
         "stream": False,
         "options": {

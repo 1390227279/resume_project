@@ -24,7 +24,52 @@ class FailingAsyncClient:
         raise httpx.ConnectError("service unavailable")
 
 
+class FakeResponse:
+    def __init__(self, body):
+        self.body = body
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.body
+
+
+class SuccessfulAsyncClient:
+    requests = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+    async def post(self, url, **kwargs):
+        self.requests.append((url, kwargs))
+        if url.endswith("/v1/extract_resume"):
+            return FakeResponse(
+                {
+                    "code": 200,
+                    "data": {
+                        "basics": {"name": "候选人"},
+                        "education": [],
+                        "work": [],
+                        "skills": [],
+                    },
+                }
+            )
+        return FakeResponse(
+            {
+                "code": 200,
+                "data": {"ai_evaluation": {"overall_score": 80}},
+            }
+        )
+
+
 class ModelFailureTestCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        SuccessfulAsyncClient.requests.clear()
+
     async def test_vision_service_network_failure_is_propagated(self):
         with patch.object(ocr_client.httpx, "AsyncClient", FailingAsyncClient):
             with self.assertRaises(ocr_client.AIModelServiceError) as raised:
@@ -40,6 +85,33 @@ class ModelFailureTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(raised.exception.error_type, "MODEL_SERVICE_UNAVAILABLE")
         self.assertTrue(raised.exception.retryable)
+
+    async def test_vision_service_accepts_direct_json(self):
+        with patch.object(ocr_client.httpx, "AsyncClient", SuccessfulAsyncClient):
+            result = await ocr_client.AIModelClient.call_vision_service(
+                "internal-image.jpg"
+            )
+
+        self.assertEqual(result.parse_source, "deepseek_direct_json")
+        self.assertEqual(result.parsed_resume["basics"]["name"], "候选人")
+
+    async def test_decision_service_sends_validated_resume(self):
+        resume = {
+            "basics": {"name": "候选人"},
+            "education": [],
+            "work": [],
+            "skills": [],
+        }
+        with patch.object(ocr_client.httpx, "AsyncClient", SuccessfulAsyncClient):
+            await ocr_client.AIModelClient.call_decision_service(
+                "Python 岗位",
+                "",
+                parsed_resume=resume,
+            )
+
+        _, request = SuccessfulAsyncClient.requests[-1]
+        self.assertEqual(request["json"]["parsed_resume"], resume)
+        self.assertEqual(request["json"]["resume_text"], "")
 
 
 if __name__ == "__main__":

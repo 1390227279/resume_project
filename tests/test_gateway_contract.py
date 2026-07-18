@@ -77,6 +77,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         gateway.ACTIVE_TASKS.clear()
         gateway.ACTIVE_BATCHES.clear()
+        gateway.RESUME_SOURCE_FILENAMES.clear()
 
     async def test_capabilities_use_confirmed_upload_limits(self):
         response = await gateway.get_system_capabilities(
