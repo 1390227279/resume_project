@@ -26,28 +26,36 @@ class ExtractRequest(BaseModel):
 @app.post("/v1/extract_resume")
 async def extract_resume(req: ExtractRequest):
     image_path = req.image_path
+    image_id = os.path.basename(image_path)
 
     if not os.path.exists(image_path):
-        logger.error(f"图片不存在: {image_path}")
-        raise HTTPException(status_code=404, detail=f"图片不存在: {image_path}")
+        logger.error(f"图片不存在: image_id={image_id}")
+        raise HTTPException(status_code=404, detail="图片不存在")
 
     try:
         with open(image_path, "rb") as f:
             img_b64 = base64.b64encode(f.read()).decode("utf-8")
     except Exception as e:
-        logger.error(f"图片读取失败: {image_path} | {e}")
-        raise HTTPException(status_code=400, detail=f"图片读取失败: {e}")
+        logger.error(
+            f"图片读取失败: image_id={image_id}, "
+            f"error_type={type(e).__name__}"
+        )
+        raise HTTPException(status_code=400, detail="图片读取失败")
 
-    logger.info(f"接收图片, 开始 Ollama DeepSeek-OCR 推理: {image_path}")
+    logger.info(f"接收图片, 开始 OCR 推理: image_id={image_id}")
 
     try:
         clean_text = await extract_single_page_b64(img_b64)
     except Exception as e:
-        logger.error(f"Ollama DeepSeek-OCR 推理失败: {e}")
-        raise HTTPException(status_code=500, detail=f"OCR 推理失败: {e}")
+        logger.error(
+            f"OCR 推理失败: image_id={image_id}, "
+            f"error_type={type(e).__name__}"
+        )
+        raise HTTPException(status_code=500, detail="OCR 推理失败")
 
-    logger.info(f"OCR 完成, 提取文本长度: {len(clean_text)} 字符")
-    logger.info(f"[S2 → S3 输入内容]\n{clean_text[:3000]}")
+    logger.info(
+        f"OCR 完成: image_id={image_id}, text_length={len(clean_text)}"
+    )
     return {"code": 200, "data": clean_text}
 
 

@@ -24,7 +24,7 @@ class AIModelClient:
         """
         🚀 职责变更：S2 现在纯粹作为 OCR 引擎，只负责提取纯文本。
         """
-        logger.info(f"👉 [通信兵] 正向 8002 端口发送图片 (极速 OCR 模式): {image_path}")
+        logger.info("👉 [通信兵] 正向 8002 端口发送内部图片")
         payload = {"image_path": image_path}
         try:
             async with httpx.AsyncClient() as client:
@@ -32,16 +32,38 @@ class AIModelClient:
                 resp.raise_for_status()
                 result = resp.json()
 
-                if result.get("code") == 200 and "data" in result:
-                    data = result["data"]
+                data = result.get("data")
+                if result.get("code") == 200 and data is not None:
                     # 兼容：如果 S2 头铁还是返回了 JSON，转成纯文本。如果是文本直接返回。
                     if isinstance(data, dict):
                         return json.dumps(data, ensure_ascii=False)
                     return str(data)
-                return "【S2 提取失败】"
+                logger.error(f"[S2 业务失败] code={result.get('code')}")
+                raise AIModelServiceError(
+                    "OCR 服务返回失败",
+                    error_type="OCR_SERVICE_UNAVAILABLE",
+                )
+        except AIModelServiceError:
+            raise
+        except httpx.TimeoutException as e:
+            logger.error(f"[S2 请求超时] error_type={type(e).__name__}")
+            raise AIModelServiceError(
+                "OCR 服务请求超时",
+                error_type="MODEL_TIMEOUT",
+            ) from e
+        except httpx.HTTPError as e:
+            logger.error(f"[S2 网络异常] error_type={type(e).__name__}")
+            raise AIModelServiceError(
+                "OCR 服务不可用",
+                error_type="OCR_SERVICE_UNAVAILABLE",
+            ) from e
         except Exception as e:
-            logger.error(f"[S2 网络/超时异常] {e}")
-            return f"【S2 网络异常】{e}"
+            logger.error(f"[S2 响应解析异常] error_type={type(e).__name__}")
+            raise AIModelServiceError(
+                "OCR 服务响应不合法",
+                error_type="MODEL_INVALID_RESPONSE",
+                retryable=False,
+            ) from e
 
     @classmethod
     async def call_decision_service(cls, jd_text: str, resume_text: str) -> dict:
@@ -72,16 +94,16 @@ class AIModelClient:
         except AIModelServiceError:
             raise
         except httpx.TimeoutException as e:
-            logger.error(f"❌ [通信兵] S3 请求超时: {e}")
+            logger.error(f"❌ [通信兵] S3 请求超时: error_type={type(e).__name__}")
             raise AIModelServiceError(
                 "决策模型请求超时",
                 error_type="MODEL_TIMEOUT",
             ) from e
         except httpx.HTTPError as e:
-            logger.error(f"❌ [通信兵] S3 网络/超时异常: {e}")
+            logger.error(f"❌ [通信兵] S3 网络异常: error_type={type(e).__name__}")
             raise AIModelServiceError("决策模型服务不可用") from e
         except Exception as e:
-            logger.error(f"❌ [通信兵] S3 响应解析异常: {e}")
+            logger.error(f"❌ [通信兵] S3 响应解析异常: error_type={type(e).__name__}")
             raise AIModelServiceError(
                 "决策模型响应不合法",
                 error_type="MODEL_INVALID_RESPONSE",

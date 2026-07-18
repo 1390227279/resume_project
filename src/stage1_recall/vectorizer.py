@@ -16,8 +16,11 @@ class ResumeVectorizer:
             self.model.max_seq_length = 512 
             logger.info("✅ [S1] BGE 向量模型加载完毕！")
         except Exception as e:
-            logger.error(f"❌ [S1] BGE 模型加载失败: {e}")
-            raise e
+            logger.error(
+                f"❌ [S1] BGE 模型加载失败: "
+                f"error_type={type(e).__name__}"
+            )
+            raise
 
     def chunk_text(self, text: str, chunk_size: int = 400, overlap: int = 50) -> list[str]:
         """

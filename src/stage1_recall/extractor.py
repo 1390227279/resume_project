@@ -1,5 +1,8 @@
-import fitz  # PyMuPDF
+import os
 import re
+
+import fitz  # PyMuPDF
+
 from src.utils.logger import logger
 
 class PDFExtractor:
@@ -11,6 +14,7 @@ class PDFExtractor:
         从 PDF 中极速提取纯文本，并进行基础脱水清洗。
         引入了视觉版块排序，完美解决双栏/三栏排版的串行乱码问题。
         """
+        resume_id = os.path.basename(pdf_path)
         try:
             doc = fitz.open(pdf_path)
             full_text = []
@@ -36,10 +40,13 @@ class PDFExtractor:
             clean_text = clean_text.strip()
             
             if not clean_text:
-                logger.warning(f"⚠️ [S1] 提取到空文本，该简历极大概率为纯图片扫描件: {pdf_path}")
+                logger.warning(f"⚠️ [S1] 提取到空文本: resume_id={resume_id}")
                 
             return clean_text
             
         except Exception as e:
-            logger.error(f"❌ [S1] PDF 提取失败 ({pdf_path}): {e}")
+            logger.error(
+                f"❌ [S1] PDF 提取失败: resume_id={resume_id}, "
+                f"error_type={type(e).__name__}"
+            )
             return ""

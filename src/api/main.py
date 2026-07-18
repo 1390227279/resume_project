@@ -68,7 +68,10 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("ℹ️  [主网关] 底层暂未实现持久化或无历史库，使用纯内存模式。")
     except Exception as e:
-        logger.error(f"❌ [主网关] 恢复 FAISS 索引失败: {e}")
+        logger.error(
+            f"❌ [主网关] 恢复 FAISS 索引失败: "
+            f"error_type={type(e).__name__}"
+        )
 
     logger.info("✅ [主网关] 引擎就绪！")
     yield
@@ -99,7 +102,10 @@ async def handle_http_error(request: Request, exc: StarletteHTTPException):
 @app.exception_handler(Exception)
 async def handle_unexpected_error(request: Request, exc: Exception):
     request_id = ensure_request_id(request)
-    logger.exception(f"❌ [网关未处理异常] request_id={request_id}: {exc}")
+    logger.exception(
+        f"❌ [网关未处理异常] request_id={request_id}, "
+        f"error_type={type(exc).__name__}"
+    )
     return error_response(
         request=request,
         status_code=500,
@@ -216,9 +222,11 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         strip_path = f"/tmp/{img_uuid}_p{page_num}_s{si}_{filename}.jpg"
                         crop.save(strip_path, "JPEG", quality=92)
 
-                        ocr = await AIModelClient.call_vision_service(strip_path)
-                        if os.path.exists(strip_path):
-                            os.remove(strip_path)
+                        try:
+                            ocr = await AIModelClient.call_vision_service(strip_path)
+                        finally:
+                            if os.path.exists(strip_path):
+                                os.remove(strip_path)
 
                         if len(ocr.strip()) < 20:
                             logger.info(f"[P{page_num}S{si}] OCR 摆烂({len(ocr)}字), PyMuPDF 精准兜底")
@@ -259,7 +267,10 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
 
         for idx, result in enumerate(s3_results):
             if isinstance(result, Exception):
-                logger.error(f"[S3 并行请求失败] idx={idx}: {result}")
+                logger.error(
+                    f"[S3 并行请求失败] idx={idx}, "
+                    f"error_type={type(result).__name__}"
+                )
                 raise result
             if result is None:
                 raise AIModelServiceError("决策模型服务未返回结果")
@@ -318,7 +329,9 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         })
 
     except AIModelServiceError as e:
-        logger.error(f"❌ [流水线模型服务异常] {e}")
+        logger.error(
+            f"❌ [流水线模型服务异常] error_type={e.error_type}"
+        )
         task.update({
             "status": "failed",
             "is_done": True,
@@ -330,7 +343,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             },
         })
     except Exception as e:
-        logger.error(f"❌ [流水线异常] {e}")
+        logger.error(f"❌ [流水线异常] error_type={type(e).__name__}")
         task.update({
             "status": "failed",
             "is_done": True,
@@ -542,7 +555,10 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
         try:
             text = S1Engine.extractor.extract_text(saved_upload.path)
         except Exception as e:
-            logger.error(f"❌ [入库文本提取失败] batch_id={batch_id}: {e}")
+            logger.error(
+                f"❌ [入库文本提取失败] batch_id={batch_id}, "
+                f"error_type={type(e).__name__}"
+            )
             text = ""
 
         if text and len(text) > 20:
@@ -573,7 +589,10 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
             batch["processed"] += len(texts)
             batch["succeeded"] += len(texts)
         except Exception as e:
-            logger.error(f"❌ [入库向量化失败] batch_id={batch_id}: {e}")
+            logger.error(
+                f"❌ [入库向量化失败] batch_id={batch_id}, "
+                f"error_type={type(e).__name__}"
+            )
             batch["processed"] += len(texts)
             batch["failed"] += len(texts)
             batch["errors"].extend(

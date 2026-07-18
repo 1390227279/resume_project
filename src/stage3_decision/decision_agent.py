@@ -133,8 +133,12 @@ async def evaluate_candidate(req: EvaluateRequest):
         return {"code": 200, "data": final_data}
         
     except Exception as e:
-        logger.error(f"❌ 联合抽取严重失败，模型发生了幻觉，原始输出:\n{response if 'response' in locals() else '无'}")
-        return {"code": 500, "msg": "模型联合提取失败", "raw_output": response if 'response' in locals() else str(e)}
+        response_length = len(response) if "response" in locals() else 0
+        logger.error(
+            f"❌ 联合抽取失败: error_type={type(e).__name__}, "
+            f"response_length={response_length}"
+        )
+        return {"code": 500, "msg": "模型联合提取失败"}
 
 if __name__ == "__main__":
     port = system_config.get("server", {}).get("port", 8001)

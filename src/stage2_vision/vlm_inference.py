@@ -38,12 +38,12 @@ async def extract_single_page_b64(img_b64: str) -> str:
             result = response.json()
             raw_text = result.get("response", "")
 
-            logger.info(f"[OCR 原始输出] 长度: {len(raw_text)} 字符\n{raw_text[:5000]}")
+            logger.info(f"[OCR 原始输出] text_length={len(raw_text)}")
 
             # 数据脱水层：剔除所有的 <|ref|> 和 [[坐标]] 锚点
             clean_markdown = re.sub(r'<\|.*?\|>', '', raw_text)
             clean_markdown = re.sub(r'\[\[.*?\]\]', '', clean_markdown)
             return clean_markdown.strip()
         except Exception as e:
-            logger.error(f"❌ [Ollama 推理异常]: {e}")
-            raise e
+            logger.error(f"❌ [Ollama 推理异常] error_type={type(e).__name__}")
+            raise

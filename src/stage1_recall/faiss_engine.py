@@ -19,7 +19,10 @@ class FAISSEngine:
                 self.index = faiss.index_cpu_to_gpu(res, 0, cpu_index)
                 logger.info("✅ [S1] FAISS GPU 索引初始化完毕")
             except Exception as e:
-                logger.warning(f"⚠️ [S1] FAISS GPU 初始化失败，降级为 CPU 模式: {e}")
+                logger.warning(
+                    f"⚠️ [S1] FAISS GPU 初始化失败，降级为 CPU 模式: "
+                    f"error_type={type(e).__name__}"
+                )
                 self.index = cpu_index
         else:
             self.index = cpu_index

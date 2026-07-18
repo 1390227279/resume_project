@@ -25,6 +25,14 @@ class FailingAsyncClient:
 
 
 class ModelFailureTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_vision_service_network_failure_is_propagated(self):
+        with patch.object(ocr_client.httpx, "AsyncClient", FailingAsyncClient):
+            with self.assertRaises(ocr_client.AIModelServiceError) as raised:
+                await ocr_client.AIModelClient.call_vision_service("internal-image.jpg")
+
+        self.assertEqual(raised.exception.error_type, "OCR_SERVICE_UNAVAILABLE")
+        self.assertTrue(raised.exception.retryable)
+
     async def test_decision_service_network_failure_is_propagated(self):
         with patch.object(ocr_client.httpx, "AsyncClient", FailingAsyncClient):
             with self.assertRaises(ocr_client.AIModelServiceError) as raised:
