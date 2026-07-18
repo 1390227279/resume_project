@@ -26,8 +26,8 @@ class SavedUpload:
     size_bytes: int
 
 
-def configured_non_negative_int(name: str) -> int:
-    raw_value = os.getenv(name, "0")
+def configured_non_negative_int(name: str, default: int = 0) -> int:
+    raw_value = os.getenv(name, str(default))
     try:
         value = int(raw_value)
     except ValueError:

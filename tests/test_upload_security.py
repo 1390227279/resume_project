@@ -1,8 +1,13 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from src.api.upload_security import UploadValidationError, save_pdf_upload
+from src.api.upload_security import (
+    UploadValidationError,
+    configured_non_negative_int,
+    save_pdf_upload,
+)
 
 
 class FakeUpload:
@@ -26,6 +31,12 @@ class FakeUpload:
 
 
 class UploadSecurityTestCase(unittest.IsolatedAsyncioTestCase):
+    def test_configured_limit_uses_confirmed_default_and_env_override(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(configured_non_negative_int("LIMIT", default=10), 10)
+        with patch.dict("os.environ", {"LIMIT": "20"}, clear=True):
+            self.assertEqual(configured_non_negative_int("LIMIT", default=10), 20)
+
     async def test_valid_pdf_uses_internal_filename(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             upload = FakeUpload(b"%PDF-1.7\nsynthetic test")

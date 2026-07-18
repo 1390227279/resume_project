@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Dict, Any
 
 # ==========================================
@@ -7,6 +7,14 @@ from typing import List, Optional, Dict, Any
 class TaskSubmitRequest(BaseModel):
     jd_text: str = Field(..., description="HR 输入的岗位需求 (JD)")
     target_count: int = Field(10, description="期望最终输出候选人数量", ge=1, le=50)
+
+    @field_validator("jd_text")
+    @classmethod
+    def validate_jd_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("岗位需求不能为空")
+        return value
 
 # ==========================================
 # 2. 客观简历特征模型 (S2 DeepSeek-VL 输出规范)

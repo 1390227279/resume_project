@@ -2,19 +2,31 @@ import uvicorn
 import asyncio
 import uuid
 import os
+from datetime import datetime, timezone
 import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
-from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Request, UploadFile, File
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing import Dict, Any
 from contextlib import asynccontextmanager
 
 from src.utils.logger import logger
 from src.utils.gpu_monitor import VRAMMonitor
+from src.api.api_contract import (
+    REQUEST_ID_HEADER,
+    api_response,
+    ensure_request_id,
+    error_response,
+    http_error_response,
+    validation_error_response,
+)
 from src.api.schemas import TaskSubmitRequest, CandidateData
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
-from src.api.task_events import build_progress_event, build_terminal_event
+from src.api.system_status import collect_service_status
+from src.api.task_events import build_progress_event, build_terminal_event, stage_name
 from src.api.upload_security import (
     UploadValidationError,
     configured_non_negative_int,
@@ -30,9 +42,10 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
-MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB")
+MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
-MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH")
+MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
+TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=0)
 
 class S1Engine:
     extractor = None
@@ -61,6 +74,87 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Nexus Core API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    request_id = ensure_request_id(request)
+    response = await call_next(request)
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request: Request, exc: RequestValidationError):
+    return validation_error_response(request, exc)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def handle_http_error(request: Request, exc: StarletteHTTPException):
+    return http_error_response(request, exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request: Request, exc: Exception):
+    request_id = ensure_request_id(request)
+    logger.exception(f"❌ [网关未处理异常] request_id={request_id}: {exc}")
+    return error_response(
+        request=request,
+        status_code=500,
+        msg="服务内部错误",
+        error_type="INTERNAL_ERROR",
+    )
+
+
+@app.get("/api/v1/system/health")
+async def get_system_health(request: Request):
+    recall_ready = all(
+        engine is not None
+        for engine in (
+            S1Engine.extractor,
+            S1Engine.vectorizer,
+            S1Engine.faiss_engine,
+        )
+    )
+    services = await collect_service_status(recall_ready)
+    is_healthy = all(status == "up" for status in services.values())
+    status_code = 200 if is_healthy else 503
+    health_data = {
+        "status": "ok" if is_healthy else "degraded",
+        "services": services,
+    }
+    if not is_healthy:
+        return error_response(
+            request=request,
+            status_code=503,
+            msg="部分服务不可用",
+            error_type="MODEL_SERVICE_UNAVAILABLE",
+            retryable=True,
+            data=health_data,
+        )
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="服务正常",
+        data=health_data,
+    )
+
+
+@app.get("/api/v1/system/capabilities")
+async def get_system_capabilities(request: Request):
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="操作成功",
+        data={
+            "accepted_file_types": ["application/pdf"],
+            "max_file_size_mb": MAX_FILE_SIZE_MB,
+            "max_files_per_batch": MAX_FILES_PER_BATCH,
+            "target_count_min": 1,
+            "target_count_max": 50,
+            "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
+        },
+    )
 
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
@@ -249,8 +343,13 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         VRAMMonitor.check_and_clean(threshold_mb=28000)
 
 @app.post("/api/v1/task/submit")
-async def submit_task(req: TaskSubmitRequest, background_tasks: BackgroundTasks):
+async def submit_task(
+    req: TaskSubmitRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+):
     task_id = f"TASK_{uuid.uuid4().hex[:8].upper()}"
+    created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     ACTIVE_TASKS[task_id] = {
         "status": "queued",
         "stage": 0,
@@ -259,9 +358,19 @@ async def submit_task(req: TaskSubmitRequest, background_tasks: BackgroundTasks)
         "results": [],
         "msg": "初始化",
         "error": None,
+        "created_at": created_at,
     }
     background_tasks.add_task(pipeline_worker, task_id, req.jd_text, req.target_count)
-    return {"code": 200, "msg": "引擎已启动", "data": {"task_id": task_id}}
+    return api_response(
+        request=request,
+        status_code=202,
+        msg="任务已创建",
+        data={
+            "task_id": task_id,
+            "status": "queued",
+            "created_at": created_at,
+        },
+    )
 
 @app.get("/api/v1/task/stream/{task_id}")
 async def stream_task_progress(task_id: str):
@@ -278,32 +387,73 @@ async def stream_task_progress(task_id: str):
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @app.get("/api/v1/task/result/{task_id}")
-async def get_task_result(task_id: str):
+async def get_task_result(task_id: str, request: Request):
     task = ACTIVE_TASKS.get(task_id)
     if task is None:
-        return JSONResponse(
+        return error_response(
+            request=request,
             status_code=404,
-            content={"code": 404, "msg": "任务不存在", "data": None},
+            msg="任务不存在",
+            error_type="TASK_NOT_FOUND",
         )
     if task.get("status") == "failed":
-        return JSONResponse(
-            status_code=409,
-            content={
-                "code": 409,
-                "msg": "任务失败",
-                "data": None,
-                "error": task.get("error"),
-            },
+        task_error = task.get("error") or {}
+        error_type = task_error.get("type", "INTERNAL_ERROR")
+        status_code = {
+            "MODEL_TIMEOUT": 504,
+            "MODEL_SERVICE_UNAVAILABLE": 503,
+        }.get(error_type, 500)
+        return error_response(
+            request=request,
+            status_code=status_code,
+            msg=task_error.get("message", "任务失败"),
+            error_type=error_type,
+            retryable=bool(task_error.get("retryable", False)),
         )
     if task.get("status") != "succeeded":
-        return JSONResponse(
+        return error_response(
+            request=request,
             status_code=409,
-            content={"code": 409, "msg": "任务未完成", "data": None},
+            msg="任务未完成",
+            error_type="TASK_NOT_READY",
         )
-    return {"code": 200, "msg": "评估完成", "data": {"task_id": task_id, "top_candidates": task["results"]}}
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="评估完成",
+        data={"task_id": task_id, "status": "succeeded", "top_candidates": task["results"]},
+    )
+
+
+@app.get("/api/v1/task/{task_id}")
+async def get_task_status(task_id: str, request: Request):
+    task = ACTIVE_TASKS.get(task_id)
+    if task is None:
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="任务不存在",
+            error_type="TASK_NOT_FOUND",
+        )
+
+    data = {
+        "task_id": task_id,
+        "status": task.get("status", "queued"),
+        "stage": stage_name(task.get("stage", 0)),
+        "progress": task.get("progress", 0),
+        "msg": task.get("msg", ""),
+    }
+    if task.get("status") == "failed":
+        data["error"] = task.get("error")
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="操作成功",
+        data=data,
+    )
 
 @app.post("/api/v1/database/upload")
-async def upload_database(files: list[UploadFile] = File(...)):
+async def upload_database(request: Request, files: list[UploadFile] = File(...)):
     logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始物理落盘与向量化...")
     saved_uploads = []
     rejected = []
@@ -330,13 +480,12 @@ async def upload_database(files: list[UploadFile] = File(...)):
             rejected.append({"filename": display_filename, "reason": e.reason})
 
     if not saved_uploads:
-        return JSONResponse(
+        return error_response(
+            request=request,
             status_code=422,
-            content={
-                "code": 422,
-                "msg": "所有文件均被拒绝",
-                "data": {"accepted_count": 0, "rejected": rejected},
-            },
+            msg="所有文件均被拒绝",
+            error_type="VALIDATION_ERROR",
+            details=rejected,
         )
 
     texts = []
@@ -359,16 +508,14 @@ async def upload_database(files: list[UploadFile] = File(...)):
                 logger.error(f"❌ FAISS 落盘失败: {e}")
 
     batch_id = f"BATCH_{uuid.uuid4().hex[:12].upper()}"
-    return JSONResponse(
+    return api_response(
+        request=request,
         status_code=202,
-        content={
-            "code": 202,
-            "msg": "文件已接收，正在入库",
-            "data": {
-                "batch_id": batch_id,
-                "accepted_count": len(saved_uploads),
-                "rejected": rejected,
-            },
+        msg="文件已接收，正在入库",
+        data={
+            "batch_id": batch_id,
+            "accepted_count": len(saved_uploads),
+            "rejected": rejected,
         },
     )
 
