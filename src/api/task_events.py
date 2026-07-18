@@ -1,5 +1,5 @@
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, MutableMapping
 
 
 STAGE_NAMES = {
@@ -17,12 +17,27 @@ def stage_name(stage: Any) -> str:
     return STAGE_NAMES.get(stage, "initializing")
 
 
-def encode_sse_event(event: str, payload: Mapping[str, Any]) -> str:
+def encode_sse_event(
+    event: str,
+    payload: Mapping[str, Any],
+    event_id: int | None = None,
+) -> str:
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"event: {event}\ndata: {data}\n\n"
+    id_line = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{id_line}event: {event}\ndata: {data}\n\n"
 
 
-def build_progress_event(task_id: str, task: Mapping[str, Any]) -> str:
+def next_event_id(task: MutableMapping[str, Any]) -> int:
+    event_id = int(task.get("event_sequence", 0)) + 1
+    task["event_sequence"] = event_id
+    return event_id
+
+
+def build_progress_event(
+    task_id: str,
+    task: Mapping[str, Any],
+    event_id: int | None = None,
+) -> str:
     stage = task.get("stage", 0)
     survived_count = 100 if isinstance(stage, int) and stage > 1 else 5000
     payload = {
@@ -33,10 +48,26 @@ def build_progress_event(task_id: str, task: Mapping[str, Any]) -> str:
         "msg": task.get("msg", ""),
         "pool_stats": {"survived_count": survived_count},
     }
-    return encode_sse_event("progress", payload)
+    return encode_sse_event("progress", payload, event_id=event_id)
 
 
-def build_terminal_event(task_id: str, task: Mapping[str, Any]) -> str:
+def build_heartbeat_event(
+    task_id: str,
+    timestamp: str,
+    event_id: int | None = None,
+) -> str:
+    return encode_sse_event(
+        "heartbeat",
+        {"task_id": task_id, "timestamp": timestamp},
+        event_id=event_id,
+    )
+
+
+def build_terminal_event(
+    task_id: str,
+    task: Mapping[str, Any],
+    event_id: int | None = None,
+) -> str:
     if task.get("status") == "failed":
         payload = {
             "task_id": task_id,
@@ -49,7 +80,7 @@ def build_terminal_event(task_id: str, task: Mapping[str, Any]) -> str:
                 "retryable": False,
             },
         }
-        return encode_sse_event("failed", payload)
+        return encode_sse_event("failed", payload, event_id=event_id)
 
     payload = {
         "task_id": task_id,
@@ -59,4 +90,4 @@ def build_terminal_event(task_id: str, task: Mapping[str, Any]) -> str:
     }
     if task.get("candidate_summary") is not None:
         payload["summary"] = task["candidate_summary"]
-    return encode_sse_event("completed", payload)
+    return encode_sse_event("completed", payload, event_id=event_id)

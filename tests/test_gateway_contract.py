@@ -76,6 +76,15 @@ def make_request(path: str) -> Request:
     )
 
 
+def make_disconnected_request(path: str) -> Request:
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    request = make_request(path)
+    request._receive = receive
+    return request
+
+
 def response_body(response) -> dict:
     return json.loads(response.body.decode("utf-8"))
 
@@ -175,6 +184,26 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["data"]["stage"], "ocr")
         self.assertEqual(body["data"]["progress"], 45)
         self.assertTrue(body["request_id"].startswith("REQ_"))
+
+    async def test_sse_has_streaming_headers_and_stops_after_disconnect(self):
+        gateway.ACTIVE_TASKS["TASK_TEST"] = {
+            "status": "running",
+            "stage": 1,
+            "progress": 10,
+            "msg": "recall",
+            "is_done": False,
+            "event_sequence": 0,
+        }
+
+        response = await gateway.stream_task_progress(
+            "TASK_TEST",
+            make_disconnected_request("/api/v1/task/stream/TASK_TEST"),
+        )
+        events = [event async for event in response.body_iterator]
+
+        self.assertEqual(response.headers["cache-control"], "no-cache")
+        self.assertEqual(response.headers["x-accel-buffering"], "no")
+        self.assertEqual(events, [])
 
     async def test_retry_creates_new_task_id(self):
         source_id, source_task = gateway.create_task_record("Python", 1)

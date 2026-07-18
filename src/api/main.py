@@ -3,6 +3,7 @@ import asyncio
 import uuid
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
@@ -38,7 +39,13 @@ from src.api.model_contract import (
 from src.api.schemas import TaskSubmitRequest, CandidateData
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
 from src.api.system_status import collect_service_status
-from src.api.task_events import build_progress_event, build_terminal_event, stage_name
+from src.api.task_events import (
+    build_heartbeat_event,
+    build_progress_event,
+    build_terminal_event,
+    next_event_id,
+    stage_name,
+)
 from src.api.upload_security import (
     UploadValidationError,
     configured_non_negative_int,
@@ -61,6 +68,8 @@ MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", defaul
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
 TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=0)
+SSE_POLL_SECONDS = 0.5
+SSE_HEARTBEAT_SECONDS = 15.0
 
 class S1Engine:
     extractor = None
@@ -498,6 +507,7 @@ def create_task_record(
         "error": None,
         "created_at": created_at,
         "retry_of": retry_of,
+        "event_sequence": 0,
         "request": {
             "jd_text": jd_text,
             "target_count": target_count,
@@ -585,18 +595,62 @@ async def retry_task(
     )
 
 @app.get("/api/v1/task/stream/{task_id}")
-async def stream_task_progress(task_id: str):
+async def stream_task_progress(task_id: str, request: Request):
     if task_id not in ACTIVE_TASKS:
         raise HTTPException(status_code=404, detail="任务不存在")
 
     async def event_generator():
         task = ACTIVE_TASKS[task_id]
+        last_signature = None
+        last_event_at = time.monotonic()
         while not task.get("is_done", False):
-            yield build_progress_event(task_id, task)
-            await asyncio.sleep(0.5)
-        yield build_terminal_event(task_id, task)
+            if await request.is_disconnected():
+                return
+
+            signature = (
+                task.get("status"),
+                task.get("stage"),
+                task.get("progress"),
+                task.get("msg"),
+            )
+            now = time.monotonic()
+            if signature != last_signature:
+                yield build_progress_event(
+                    task_id,
+                    task,
+                    event_id=next_event_id(task),
+                )
+                last_signature = signature
+                last_event_at = now
+            elif now - last_event_at >= SSE_HEARTBEAT_SECONDS:
+                timestamp = datetime.now(timezone.utc).isoformat().replace(
+                    "+00:00",
+                    "Z",
+                )
+                yield build_heartbeat_event(
+                    task_id,
+                    timestamp,
+                    event_id=next_event_id(task),
+                )
+                last_event_at = now
+            await asyncio.sleep(SSE_POLL_SECONDS)
+
+        if not await request.is_disconnected():
+            yield build_terminal_event(
+                task_id,
+                task,
+                event_id=next_event_id(task),
+            )
         
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 @app.get("/api/v1/task/result/{task_id}")
 async def get_task_result(task_id: str, request: Request):

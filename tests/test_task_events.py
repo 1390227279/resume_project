@@ -1,7 +1,12 @@
 import json
 import unittest
 
-from src.api.task_events import build_progress_event, build_terminal_event
+from src.api.task_events import (
+    build_heartbeat_event,
+    build_progress_event,
+    build_terminal_event,
+    next_event_id,
+)
 
 
 def event_payload(event: str) -> dict:
@@ -10,6 +15,32 @@ def event_payload(event: str) -> dict:
 
 
 class TaskEventsTestCase(unittest.TestCase):
+    def test_event_id_is_encoded_and_monotonic(self):
+        task = {}
+
+        first_id = next_event_id(task)
+        second_id = next_event_id(task)
+        event = build_progress_event(
+            "TASK_TEST",
+            {"status": "running", "stage": 1, "progress": 10},
+            event_id=first_id,
+        )
+
+        self.assertTrue(event.startswith("id: 1\nevent: progress\n"))
+        self.assertEqual(second_id, 2)
+
+    def test_heartbeat_has_timestamp_and_event_id(self):
+        event = build_heartbeat_event(
+            "TASK_TEST",
+            "2026-07-18T12:00:00Z",
+            event_id=3,
+        )
+
+        self.assertTrue(event.startswith("id: 3\nevent: heartbeat\n"))
+        payload = event_payload(event)
+        self.assertEqual(payload["task_id"], "TASK_TEST")
+        self.assertEqual(payload["timestamp"], "2026-07-18T12:00:00Z")
+
     def test_progress_event_has_named_stage_and_status(self):
         event = build_progress_event(
             "TASK_TEST",
