@@ -57,4 +57,6 @@ def build_terminal_event(task_id: str, task: Mapping[str, Any]) -> str:
         "progress": 100,
         "result_url": f"/api/v1/task/result/{task_id}",
     }
+    if task.get("candidate_summary") is not None:
+        payload["summary"] = task["candidate_summary"]
     return encode_sse_event("completed", payload)

@@ -47,9 +47,19 @@ class TaskEventsTestCase(unittest.TestCase):
         self.assertEqual(payload["error"], error)
 
     def test_completed_terminal_event_is_success(self):
+        summary = {
+            "recalled_count": 2,
+            "succeeded_count": 1,
+            "failed_count": 1,
+        }
         event = build_terminal_event(
             "TASK_TEST",
-            {"status": "succeeded", "stage": 4, "progress": 100},
+            {
+                "status": "succeeded",
+                "stage": 4,
+                "progress": 100,
+                "candidate_summary": summary,
+            },
         )
 
         self.assertTrue(event.startswith("event: completed\n"))
@@ -57,6 +67,7 @@ class TaskEventsTestCase(unittest.TestCase):
         self.assertEqual(payload["status"], "succeeded")
         self.assertEqual(payload["progress"], 100)
         self.assertEqual(payload["result_url"], "/api/v1/task/result/TASK_TEST")
+        self.assertEqual(payload["summary"], summary)
 
 
 if __name__ == "__main__":

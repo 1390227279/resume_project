@@ -61,7 +61,22 @@ class SuccessfulAsyncClient:
         return FakeResponse(
             {
                 "code": 200,
-                "data": {"ai_evaluation": {"overall_score": 80}},
+                "data": {
+                    "ai_evaluation": {
+                        "overall_score": 80,
+                        "radar_dimensions": {
+                            "technical": 80,
+                            "experience": 80,
+                            "education": 80,
+                            "communication": 80,
+                            "leadership": 80,
+                            "stability": 80,
+                        },
+                        "pros": [],
+                        "cons": [],
+                        "advice": "",
+                    }
+                },
             }
         )
 

@@ -2,6 +2,7 @@ import uvicorn
 import asyncio
 import uuid
 import os
+import tempfile
 from datetime import datetime, timezone
 import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
@@ -22,6 +23,12 @@ from src.api.api_contract import (
     error_response,
     http_error_response,
     validation_error_response,
+)
+from src.api.candidate_processing import (
+    aggregate_candidate_error,
+    build_candidate_failure,
+    candidate_summary,
+    scaled_progress,
 )
 from src.api.model_contract import (
     QWEN_FALLBACK_SOURCE,
@@ -170,6 +177,94 @@ async def get_system_capabilities(request: Request):
         },
     )
 
+
+async def extract_recalled_resume(filename: str) -> dict[str, Any]:
+    pdf_path = os.path.join(RAW_RESUME_DIR, filename)
+    if not os.path.exists(pdf_path):
+        raise FileNotFoundError("召回的简历文件不存在")
+
+    img_uuid = uuid.uuid4().hex[:8]
+    resume_parts = []
+    with fitz.open(pdf_path) as doc:
+        max_pages = min(len(doc), 3)
+        for page_num in range(max_pages):
+            page = doc.load_page(page_num)
+            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            h, w = pix.height, pix.width
+
+            page_dict = page.get_text("dict")
+            scale_y = h / page.rect.height
+            overlap = int(h * 0.05)
+            strips = [
+                (0, int(h * 0.35) + overlap),
+                (int(h * 0.35) - overlap, int(h * 0.70) + overlap),
+                (int(h * 0.70) - overlap, h),
+            ]
+
+            for strip_index, (y0, y1) in enumerate(strips):
+                y0 = max(0, y0)
+                y1 = min(h, y1)
+                crop = img.crop((0, y0, w, y1))
+                strip_name = (
+                    f"{img_uuid}_p{page_num}_s{strip_index}_{filename}.jpg"
+                )
+                strip_path = os.path.join(tempfile.gettempdir(), strip_name)
+                crop.save(strip_path, "JPEG", quality=92)
+
+                try:
+                    extraction = await AIModelClient.call_vision_service(strip_path)
+                finally:
+                    if os.path.exists(strip_path):
+                        os.remove(strip_path)
+
+                if (
+                    extraction.parsed_resume is None
+                    and len(extraction.raw_text.strip()) < 20
+                ):
+                    logger.info(
+                        f"[P{page_num}S{strip_index}] OCR 文本过短, "
+                        "PyMuPDF 精准兜底"
+                    )
+                    y0_pdf = y0 / scale_y
+                    y1_pdf = y1 / scale_y
+                    fallback_lines = []
+                    for block in page_dict.get("blocks", []):
+                        if block.get("type") != 0:
+                            continue
+                        block_y = block["bbox"][1]
+                        if y0_pdf <= block_y <= y1_pdf:
+                            for line in block.get("lines", []):
+                                line_text = " ".join(
+                                    span["text"]
+                                    for span in line.get("spans", [])
+                                )
+                                fallback_lines.append(line_text)
+                    extraction = S2ExtractionResult(
+                        parse_source=QWEN_FALLBACK_SOURCE,
+                        raw_text="\n".join(fallback_lines),
+                    )
+                elif extraction.parsed_resume is not None:
+                    logger.info(
+                        f"[P{page_num}S{strip_index}] 直接 JSON 校验通过"
+                    )
+                else:
+                    logger.info(
+                        f"[P{page_num}S{strip_index}] OCR 文本完成 "
+                        f"(text_length={len(extraction.raw_text)})"
+                    )
+
+                resume_parts.append(extraction)
+
+    combined = combine_s2_results(resume_parts)
+    return {
+        "resume_id": filename,
+        "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
+        "raw_text": combined.raw_text,
+        "parsed_resume": combined.parsed_resume,
+        "parse_source": combined.parse_source,
+    }
+
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
     top_candidates = []
@@ -187,104 +282,61 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         if not recalled_filenames:
             raise ValueError("FAISS 检索结果为空！请确认是否已入库简历。")
             
-        task.update({"progress": 100})
+        task.update({"progress": 25})
         
         # --- 漏斗 2: 视觉提取 (处理多页长图) ---
-        task.update({"stage": 2, "progress": 0, "msg": "DeepSeek-OCR 简历解析中..."})
+        task.update({"stage": 2, "progress": 25, "msg": "DeepSeek-OCR 简历解析中..."})
         parsed_results = []
+        candidate_failures = []
         for idx, filename in enumerate(recalled_filenames):
-            pdf_path = os.path.join(RAW_RESUME_DIR, filename)
-            img_uuid = uuid.uuid4().hex[:8]
-            resume_parts = []
+            source_filename = RESUME_SOURCE_FILENAMES.get(filename, filename)
+            try:
+                parsed_results.append(await extract_recalled_resume(filename))
+            except Exception as error:
+                logger.error(
+                    f"[S2 候选人处理失败] idx={idx}, "
+                    f"error_type={type(error).__name__}"
+                )
+                candidate_failures.append(
+                    build_candidate_failure(
+                        filename,
+                        source_filename,
+                        "ocr",
+                        error,
+                    )
+                )
+            finally:
+                task.update(
+                    {
+                        "progress": scaled_progress(
+                            25,
+                            45,
+                            idx + 1,
+                            len(recalled_filenames),
+                        )
+                    }
+                )
 
-            if not os.path.exists(pdf_path):
-                raise FileNotFoundError("召回的简历文件不存在")
-
-            with fitz.open(pdf_path) as doc:
-                max_pages = min(len(doc), 3)
-
-                for page_num in range(max_pages):
-                    page = doc.load_page(page_num)
-                    pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-                    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                    h, w = pix.height, pix.width
-
-                    # 获取带坐标的文本块，用于条带级精准兜底
-                    page_dict = page.get_text("dict")
-                    page_h_pdf = page.rect.height
-                    scale_y = h / page_h_pdf
-
-                    # 每页切3条，5%重叠防截断
-                    overlap = int(h * 0.05)
-                    strips = [
-                        (0, int(h * 0.35) + overlap),
-                        (int(h * 0.35) - overlap, int(h * 0.70) + overlap),
-                        (int(h * 0.70) - overlap, h),
-                    ]
-
-                    for si, (y0, y1) in enumerate(strips):
-                        y0 = max(0, y0)
-                        y1 = min(h, y1)
-                        crop = img.crop((0, y0, w, y1))
-                        strip_path = f"/tmp/{img_uuid}_p{page_num}_s{si}_{filename}.jpg"
-                        crop.save(strip_path, "JPEG", quality=92)
-
-                        try:
-                            extraction = await AIModelClient.call_vision_service(strip_path)
-                        finally:
-                            if os.path.exists(strip_path):
-                                os.remove(strip_path)
-
-                        if (
-                            extraction.parsed_resume is None
-                            and len(extraction.raw_text.strip()) < 20
-                        ):
-                            logger.info(
-                                f"[P{page_num}S{si}] OCR 文本过短, PyMuPDF 精准兜底"
-                            )
-                            # 按 y 坐标筛选该条带的文本块
-                            y0_pdf = y0 / scale_y
-                            y1_pdf = y1 / scale_y
-                            fallback_lines = []
-                            for block in page_dict.get("blocks", []):
-                                if block.get("type") != 0:
-                                    continue
-                                block_y = block["bbox"][1]
-                                if y0_pdf <= block_y <= y1_pdf:
-                                    for line in block.get("lines", []):
-                                        line_text = " ".join(
-                                            span["text"]
-                                            for span in line.get("spans", [])
-                                        )
-                                        fallback_lines.append(line_text)
-                            extraction = S2ExtractionResult(
-                                parse_source=QWEN_FALLBACK_SOURCE,
-                                raw_text="\n".join(fallback_lines),
-                            )
-                        elif extraction.parsed_resume is not None:
-                            logger.info(f"[P{page_num}S{si}] 直接 JSON 校验通过")
-                        else:
-                            logger.info(
-                                f"[P{page_num}S{si}] OCR 文本完成 "
-                                f"(text_length={len(extraction.raw_text)})"
-                            )
-
-                        resume_parts.append(extraction)
-
-            combined = combine_s2_results(resume_parts)
-            parsed_results.append(
+        if not parsed_results:
+            aggregate_error = aggregate_candidate_error(candidate_failures)
+            task.update(
                 {
-                    "resume_id": filename,
-                    "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
-                    "raw_text": combined.raw_text,
-                    "parsed_resume": combined.parsed_resume,
-                    "parse_source": combined.parse_source,
+                    "candidate_summary": candidate_summary(
+                        len(recalled_filenames),
+                        0,
+                        candidate_failures,
+                    ),
+                    "candidate_errors": candidate_failures,
                 }
             )
-            task.update({"progress": int(((idx + 1) / len(recalled_filenames)) * 100)})
+            raise AIModelServiceError(
+                aggregate_error["message"],
+                error_type=aggregate_error["type"],
+                retryable=aggregate_error["retryable"],
+            )
 
         # --- 漏斗 3: 逻辑精排 (直接 JSON 只评估，其他路径联合抽取) ---
-        task.update({"stage": 3, "progress": 0, "msg": "Qwen-7B 结构校验与评估中..."})
+        task.update({"stage": 3, "progress": 70, "msg": "Qwen-7B 结构校验与评估中..."})
 
         # 🚀 并行化：asyncio.gather 同时向 S3 发起全部请求，流水线吞吐提升 N 倍
         async def evaluate_one(item):
@@ -299,68 +351,103 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         s3_results = await asyncio.gather(*s3_coros, return_exceptions=True)
 
         for idx, result in enumerate(s3_results):
+            item = parsed_results[idx]
             if isinstance(result, Exception):
                 logger.error(
                     f"[S3 并行请求失败] idx={idx}, "
                     f"error_type={type(result).__name__}"
                 )
-                raise result
-            if result is None:
-                raise AIModelServiceError("决策模型服务未返回结果")
-            item, s3_output = result
-
-            ai_eval = s3_output.get("ai_evaluation", {})
-            parsed_res = item["parsed_resume"] or s3_output.get("parsed_resume", {})
-
-            # 防崩溃护盾：大模型输出空字符串或类型错误时的全方位清洗
-            if isinstance(ai_eval, dict):
+                candidate_failures.append(
+                    build_candidate_failure(
+                        item["resume_id"],
+                        item["source_filename"],
+                        "decision",
+                        result,
+                    )
+                )
+            else:
                 try:
-                    ai_eval["overall_score"] = int(ai_eval.get("overall_score", 0))
-                except (ValueError, TypeError):
-                    ai_eval["overall_score"] = 0
+                    result_item, s3_output = result
+                    if not isinstance(s3_output, dict):
+                        raise AIModelServiceError(
+                            "决策模型响应不合法",
+                            error_type="MODEL_INVALID_RESPONSE",
+                            retryable=False,
+                        )
 
-                radar = ai_eval.get("radar_dimensions", {})
-                if isinstance(radar, dict):
-                    dims = ["technical", "experience", "education", "communication", "leadership", "stability"]
-                    for dim in dims:
-                        try:
-                            radar[dim] = int(radar.get(dim, 0))
-                        except (ValueError, TypeError):
-                            radar[dim] = 0
-                    ai_eval["radar_dimensions"] = radar
-                else:
-                    ai_eval["radar_dimensions"] = {dim: 0 for dim in ["technical", "experience", "education", "communication", "leadership", "stability"]}
-                    
-            # 🚨 简历解析防崩溃护盾：强制保证 skills, education, work 是 List 类型
-            if isinstance(parsed_res, dict):
-                for list_field in ["skills", "education", "work"]:
-                    field_val = parsed_res.get(list_field, [])
-                    if isinstance(field_val, dict):
-                        # 大模型把列表写成了单个对象，强行套一层列表
-                        parsed_res[list_field] = [field_val]
-                    elif not isinstance(field_val, list):
-                        parsed_res[list_field] = []
-            
-            candidate = CandidateData(
-                resume_id=item["resume_id"],
-                source_filename=item["source_filename"],
-                parse_source=item["parse_source"],
-                ai_evaluation=ai_eval, 
-                parsed_resume=parsed_res 
+                    ai_eval = s3_output.get("ai_evaluation", {})
+                    parsed_res = result_item["parsed_resume"] or s3_output.get(
+                        "parsed_resume",
+                        {},
+                    )
+
+                    candidate = CandidateData(
+                        resume_id=result_item["resume_id"],
+                        source_filename=result_item["source_filename"],
+                        parse_source=result_item["parse_source"],
+                        ai_evaluation=ai_eval,
+                        parsed_resume=parsed_res,
+                    )
+                    top_candidates.append(candidate.model_dump())
+                except Exception as error:
+                    logger.error(
+                        f"[S3 候选人结果失败] idx={idx}, "
+                        f"error_type={type(error).__name__}"
+                    )
+                    candidate_failures.append(
+                        build_candidate_failure(
+                            item["resume_id"],
+                            item["source_filename"],
+                            "decision",
+                            error,
+                        )
+                    )
+            task.update(
+                {
+                    "progress": scaled_progress(
+                        70,
+                        29,
+                        idx + 1,
+                        len(parsed_results),
+                    )
+                }
             )
-            top_candidates.append(candidate.model_dump())
-            task.update({"progress": int(((idx + 1) / len(parsed_results)) * 100)})
+
+        if not top_candidates:
+            aggregate_error = aggregate_candidate_error(candidate_failures)
+            task.update(
+                {
+                    "candidate_summary": candidate_summary(
+                        len(recalled_filenames),
+                        0,
+                        candidate_failures,
+                    ),
+                    "candidate_errors": candidate_failures,
+                }
+            )
+            raise AIModelServiceError(
+                aggregate_error["message"],
+                error_type=aggregate_error["type"],
+                retryable=aggregate_error["retryable"],
+            )
 
         # --- 收尾 ---
         top_candidates.sort(key=lambda x: x["ai_evaluation"].get("overall_score", 0), reverse=True)
+        summary = candidate_summary(
+            len(recalled_filenames),
+            len(top_candidates),
+            candidate_failures,
+        )
         task.update({
             "status": "succeeded",
             "stage": 4,
             "is_done": True,
             "results": top_candidates,
-            "msg": "评估完成",
+            "msg": "评估完成" if not candidate_failures else "评估完成，部分候选人处理失败",
             "progress": 100,
             "error": None,
+            "candidate_summary": summary,
+            "candidate_errors": candidate_failures,
         })
 
     except AIModelServiceError as e:
@@ -546,7 +633,14 @@ async def get_task_result(task_id: str, request: Request):
         request=request,
         status_code=200,
         msg="评估完成",
-        data={"task_id": task_id, "status": "succeeded", "top_candidates": task["results"]},
+        data={
+            "task_id": task_id,
+            "status": "succeeded",
+            "top_candidates": task["results"],
+            "summary": task.get("candidate_summary")
+            or candidate_summary(0, len(task["results"]), []),
+            "errors": task.get("candidate_errors", []),
+        },
     )
 
 
@@ -572,6 +666,9 @@ async def get_task_status(task_id: str, request: Request):
         data["retry_of"] = task["retry_of"]
     if task.get("status") == "failed":
         data["error"] = task.get("error")
+    if task.get("candidate_summary") is not None:
+        data["summary"] = task["candidate_summary"]
+        data["errors"] = task.get("candidate_errors", [])
     return api_response(
         request=request,
         status_code=200,

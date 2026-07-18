@@ -4,7 +4,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import BackgroundTasks, Request
 
@@ -19,8 +19,15 @@ def fake_module(name: str, **attributes):
 
 
 class FakeModelServiceError(RuntimeError):
-    error_type = "MODEL_SERVICE_UNAVAILABLE"
-    retryable = True
+    def __init__(
+        self,
+        message: str,
+        error_type: str = "MODEL_SERVICE_UNAVAILABLE",
+        retryable: bool = True,
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+        self.retryable = retryable
 
 
 gateway_dependencies = {
@@ -73,11 +80,58 @@ def response_body(response) -> dict:
     return json.loads(response.body.decode("utf-8"))
 
 
+def parsed_resume() -> dict:
+    return {
+        "basics": {"name": "候选人"},
+        "education": [],
+        "work": [],
+        "skills": [],
+    }
+
+
+def ai_evaluation(score: int = 80) -> dict:
+    return {
+        "overall_score": score,
+        "radar_dimensions": {
+            "technical": score,
+            "experience": score,
+            "education": score,
+            "communication": score,
+            "leadership": score,
+            "stability": score,
+        },
+        "pros": [],
+        "cons": [],
+        "advice": "",
+    }
+
+
+def extraction_item(resume_id: str) -> dict:
+    return {
+        "resume_id": resume_id,
+        "source_filename": f"{resume_id}.pdf",
+        "raw_text": "resume text",
+        "parsed_resume": None,
+        "parse_source": "qwen_fallback",
+    }
+
+
 class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         gateway.ACTIVE_TASKS.clear()
         gateway.ACTIVE_BATCHES.clear()
         gateway.RESUME_SOURCE_FILENAMES.clear()
+
+    def prepare_pipeline(self, resume_ids: list[str]):
+        tensor = Mock()
+        tensor.cpu.return_value.numpy.return_value = "jd-vector"
+        gateway.S1Engine.vectorizer = Mock()
+        gateway.S1Engine.vectorizer.encode.return_value = tensor
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.search.return_value = [
+            {"resume_id": resume_id, "score": 1.0}
+            for resume_id in resume_ids
+        ]
 
     async def test_capabilities_use_confirmed_upload_limits(self):
         response = await gateway.get_system_capabilities(
@@ -212,6 +266,115 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         body = response_body(response)
         self.assertEqual(body["data"]["status"], "succeeded")
         self.assertEqual(body["data"]["total"], 1)
+
+    async def test_ocr_failure_is_isolated_when_another_candidate_succeeds(self):
+        resume_ids = ["RESUME_OK", "RESUME_MISSING"]
+        self.prepare_pipeline(resume_ids)
+        gateway.AIModelClient.call_decision_service = AsyncMock(
+            return_value={
+                "parsed_resume": parsed_resume(),
+                "ai_evaluation": ai_evaluation(),
+            }
+        )
+        task_id, task = gateway.create_task_record("Python", 2)
+
+        extractor = AsyncMock(
+            side_effect=[
+                extraction_item("RESUME_OK"),
+                FileNotFoundError("D:/private/resume.pdf"),
+            ]
+        )
+        with patch.object(gateway, "extract_recalled_resume", extractor):
+            await gateway.pipeline_worker(task_id, "Python", 2)
+
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(task["candidate_summary"]["succeeded_count"], 1)
+        self.assertEqual(task["candidate_summary"]["failed_count"], 1)
+        self.assertEqual(len(task["results"]), 1)
+        self.assertNotIn(
+            "private",
+            task["candidate_errors"][0]["error"]["message"],
+        )
+
+        response = await gateway.get_task_result(
+            task_id,
+            make_request(f"/api/v1/task/result/{task_id}"),
+        )
+        body = response_body(response)
+        self.assertEqual(body["data"]["summary"]["failed_count"], 1)
+        self.assertEqual(len(body["data"]["errors"]), 1)
+
+    async def test_decision_failure_is_isolated(self):
+        resume_ids = ["RESUME_OK", "RESUME_FAILED"]
+        self.prepare_pipeline(resume_ids)
+        gateway.AIModelClient.call_decision_service = AsyncMock(
+            side_effect=[
+                {
+                    "parsed_resume": parsed_resume(),
+                    "ai_evaluation": ai_evaluation(),
+                },
+                FakeModelServiceError("private upstream detail"),
+            ]
+        )
+        task_id, task = gateway.create_task_record("Python", 2)
+
+        with patch.object(
+            gateway,
+            "extract_recalled_resume",
+            AsyncMock(side_effect=[extraction_item(value) for value in resume_ids]),
+        ):
+            await gateway.pipeline_worker(task_id, "Python", 2)
+
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(task["candidate_summary"]["succeeded_count"], 1)
+        self.assertEqual(task["candidate_summary"]["failed_count"], 1)
+        self.assertEqual(
+            task["candidate_errors"][0]["error"]["type"],
+            "MODEL_SERVICE_UNAVAILABLE",
+        )
+
+    async def test_all_candidate_failures_keep_failed_terminal_state(self):
+        self.prepare_pipeline(["RESUME_FAILED"])
+        task_id, task = gateway.create_task_record("Python", 1)
+
+        with patch.object(
+            gateway,
+            "extract_recalled_resume",
+            AsyncMock(side_effect=FakeModelServiceError("private detail")),
+        ):
+            await gateway.pipeline_worker(task_id, "Python", 1)
+
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["progress"], 70)
+        self.assertTrue(task["error"]["retryable"])
+        self.assertEqual(task["candidate_summary"]["failed_count"], 1)
+
+        response = await gateway.get_task_status(
+            task_id,
+            make_request(f"/api/v1/task/{task_id}"),
+        )
+        body = response_body(response)
+        self.assertEqual(body["data"]["summary"]["failed_count"], 1)
+        self.assertEqual(len(body["data"]["errors"]), 1)
+
+    async def test_all_decision_failures_stop_at_ninety_nine_percent(self):
+        self.prepare_pipeline(["RESUME_FAILED"])
+        gateway.AIModelClient.call_decision_service = AsyncMock(
+            side_effect=FakeModelServiceError("private upstream detail")
+        )
+        task_id, task = gateway.create_task_record("Python", 1)
+
+        with patch.object(
+            gateway,
+            "extract_recalled_resume",
+            AsyncMock(return_value=extraction_item("RESUME_FAILED")),
+        ):
+            await gateway.pipeline_worker(task_id, "Python", 1)
+
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["progress"], 99)
+        self.assertTrue(task["error"]["retryable"])
+        self.assertEqual(task["candidate_summary"]["failed_count"], 1)
 
 
 if __name__ == "__main__":

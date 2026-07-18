@@ -2,7 +2,12 @@ from typing import Any
 
 import httpx
 
-from src.api.model_contract import S2ExtractionResult, normalize_s2_output
+from src.api.model_contract import (
+    S2ExtractionResult,
+    normalize_s2_output,
+    validate_ai_evaluation_output,
+    validate_parsed_resume_output,
+)
 from src.utils.logger import logger
 
 
@@ -92,8 +97,19 @@ class AIModelClient:
 
                 data = result.get("data")
                 if result.get("code") == 200 and isinstance(data, dict):
+                    validated_data = {
+                        "ai_evaluation": validate_ai_evaluation_output(
+                            data.get("ai_evaluation")
+                        )
+                    }
+                    if parsed_resume is None:
+                        validated_data["parsed_resume"] = (
+                            validate_parsed_resume_output(
+                                data.get("parsed_resume")
+                            )
+                        )
                     logger.info("✅ [通信兵] S3 大脑完美完成【信息抽取与打分】！")
-                    return data  # 包含 parsed_resume 和 ai_evaluation
+                    return validated_data
 
                 logger.error(f"❌ [通信兵] S3 业务报错: code={result.get('code')}")
                 raise AIModelServiceError("决策模型服务返回失败")
