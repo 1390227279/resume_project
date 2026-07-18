@@ -12,27 +12,27 @@ class TaskSubmitRequest(BaseModel):
 # 2. 客观简历特征模型 (S2 DeepSeek-VL 输出规范)
 # ==========================================
 class BasicsModel(BaseModel):
-    name: str = Field(default="未命名")
+    name: str = Field(default="")
     label: str = Field(default="")
     email: str = Field(default="")
     phone: str = Field(default="")
 
 class WorkModel(BaseModel):
-    name: str = Field(default="某公司")
-    position: str = Field(default="未知职位")
+    name: str = Field(default="")
+    position: str = Field(default="")
     startDate: str = Field(default="")
     endDate: str = Field(default="")
     summary: str = Field(default="")
 
 class EducationModel(BaseModel):
-    institution: str = Field(default="某学校")
-    area: str = Field(default="未知专业")
+    institution: str = Field(default="")
+    area: str = Field(default="")
     studyType: str = Field(default="")
     startDate: str = Field(default="")
     endDate: str = Field(default="")
 
 class SkillModel(BaseModel):
-    name: str = Field(default="专业技能")
+    name: str = Field(default="")
     keywords: List[str] = Field(default_factory=list)
 
 class ParsedResumeSchema(BaseModel):
@@ -53,11 +53,11 @@ class RadarDimensions(BaseModel):
     stability: int = Field(default=0, ge=0, le=100)
 
 class AIEvaluationSchema(BaseModel):
-    overall_score: int = Field(..., description="综合得分")
+    overall_score: int = Field(default=0, description="综合得分", ge=0, le=100)
     radar_dimensions: RadarDimensions = Field(default_factory=RadarDimensions)
     pros: List[str] = Field(default_factory=list)
     cons: List[str] = Field(default_factory=list)
-    advice: str = Field(default="暂无建议")
+    advice: str = Field(default="")
 
 # ==========================================
 # 4. 前端输出响应模型

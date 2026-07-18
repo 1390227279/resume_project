@@ -66,5 +66,5 @@ class AIModelClient:
         """S3 彻底崩溃时的全局保底数据"""
         return {
             "parsed_resume": ParsedResumeSchema().model_dump(),
-            "ai_evaluation": AIEvaluationSchema(overall_score=60, advice="系统保护默认兜底").model_dump()
+            "ai_evaluation": AIEvaluationSchema().model_dump()
         }

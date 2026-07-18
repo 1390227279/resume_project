@@ -20,9 +20,6 @@ from src.stage1_recall.extractor import PDFExtractor
 from src.stage1_recall.vectorizer import ResumeVectorizer
 from src.stage1_recall.faiss_engine import FAISSEngine
 
-app = FastAPI(title="Nexus Core API", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
@@ -51,6 +48,9 @@ async def lifespan(app: FastAPI):
     logger.info("✅ [主网关] 引擎就绪！")
     yield
     logger.info("🛑 [主网关] 正在关闭...")
+
+app = FastAPI(title="Nexus Core API", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
