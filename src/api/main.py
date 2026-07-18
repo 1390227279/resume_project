@@ -40,6 +40,8 @@ from src.stage1_recall.vectorizer import ResumeVectorizer
 from src.stage1_recall.faiss_engine import FAISSEngine
 
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
+ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
+S1_ENGINE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
@@ -164,9 +166,10 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     try:
         # --- 漏斗 1: 极速召回 ---
         task.update({"stage": 1, "progress": 10, "msg": "FAISS 向量检索中..."})
-        jd_tensor = S1Engine.vectorizer.encode([jd_text])
-        jd_vector_np = jd_tensor.cpu().numpy() if hasattr(jd_tensor, 'cpu') else jd_tensor.numpy()
-        search_results = S1Engine.faiss_engine.search(jd_vector_np, top_k=target_count)
+        async with S1_ENGINE_LOCK:
+            jd_tensor = S1Engine.vectorizer.encode([jd_text])
+            jd_vector_np = jd_tensor.cpu().numpy() if hasattr(jd_tensor, 'cpu') else jd_tensor.numpy()
+            search_results = S1Engine.faiss_engine.search(jd_vector_np, top_k=target_count)
         recalled_filenames = [res["resume_id"] for res in search_results]
         
         if not recalled_filenames:
@@ -342,15 +345,15 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         logger.info(f"🧹 [{task_id}] 流水线结束，触发 V100 显存清理...")
         VRAMMonitor.check_and_clean(threshold_mb=28000)
 
-@app.post("/api/v1/task/submit")
-async def submit_task(
-    req: TaskSubmitRequest,
-    background_tasks: BackgroundTasks,
-    request: Request,
-):
+
+def create_task_record(
+    jd_text: str,
+    target_count: int,
+    retry_of: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     task_id = f"TASK_{uuid.uuid4().hex[:8].upper()}"
     created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    ACTIVE_TASKS[task_id] = {
+    task = {
         "status": "queued",
         "stage": 0,
         "progress": 0,
@@ -359,7 +362,22 @@ async def submit_task(
         "msg": "初始化",
         "error": None,
         "created_at": created_at,
+        "retry_of": retry_of,
+        "request": {
+            "jd_text": jd_text,
+            "target_count": target_count,
+        },
     }
+    ACTIVE_TASKS[task_id] = task
+    return task_id, task
+
+@app.post("/api/v1/task/submit")
+async def submit_task(
+    req: TaskSubmitRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+):
+    task_id, task = create_task_record(req.jd_text, req.target_count)
     background_tasks.add_task(pipeline_worker, task_id, req.jd_text, req.target_count)
     return api_response(
         request=request,
@@ -368,7 +386,66 @@ async def submit_task(
         data={
             "task_id": task_id,
             "status": "queued",
-            "created_at": created_at,
+            "created_at": task["created_at"],
+        },
+    )
+
+
+@app.post("/api/v1/task/retry/{task_id}")
+async def retry_task(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    request: Request,
+):
+    source_task = ACTIVE_TASKS.get(task_id)
+    if source_task is None:
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="任务不存在",
+            error_type="TASK_NOT_FOUND",
+        )
+
+    source_error = source_task.get("error") or {}
+    if source_task.get("status") != "failed" or not source_error.get("retryable"):
+        return error_response(
+            request=request,
+            status_code=409,
+            msg="当前任务不可重试",
+            error_type="TASK_NOT_RETRYABLE",
+        )
+
+    source_request = source_task.get("request") or {}
+    jd_text = source_request.get("jd_text")
+    target_count = source_request.get("target_count")
+    if not isinstance(jd_text, str) or not isinstance(target_count, int):
+        return error_response(
+            request=request,
+            status_code=409,
+            msg="原任务缺少可重试参数",
+            error_type="TASK_NOT_RETRYABLE",
+        )
+
+    new_task_id, new_task = create_task_record(
+        jd_text,
+        target_count,
+        retry_of=task_id,
+    )
+    background_tasks.add_task(
+        pipeline_worker,
+        new_task_id,
+        jd_text,
+        target_count,
+    )
+    return api_response(
+        request=request,
+        status_code=202,
+        msg="已创建重试任务",
+        data={
+            "task_id": new_task_id,
+            "retry_of": task_id,
+            "status": "queued",
+            "created_at": new_task["created_at"],
         },
     )
 
@@ -443,6 +520,8 @@ async def get_task_status(task_id: str, request: Request):
         "progress": task.get("progress", 0),
         "msg": task.get("msg", ""),
     }
+    if task.get("retry_of"):
+        data["retry_of"] = task["retry_of"]
     if task.get("status") == "failed":
         data["error"] = task.get("error")
     return api_response(
@@ -452,9 +531,104 @@ async def get_task_status(task_id: str, request: Request):
         data=data,
     )
 
+def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
+    batch = ACTIVE_BATCHES[batch_id]
+    batch["status"] = "running"
+    texts = []
+    doc_ids = []
+    pending_filenames = []
+
+    for saved_upload in saved_uploads:
+        try:
+            text = S1Engine.extractor.extract_text(saved_upload.path)
+        except Exception as e:
+            logger.error(f"❌ [入库文本提取失败] batch_id={batch_id}: {e}")
+            text = ""
+
+        if text and len(text) > 20:
+            texts.append(text)
+            doc_ids.append(saved_upload.internal_filename)
+            pending_filenames.append(saved_upload.source_filename)
+        else:
+            batch["processed"] += 1
+            batch["failed"] += 1
+            batch["errors"].append(
+                {
+                    "filename": saved_upload.source_filename,
+                    "reason": "TEXT_EXTRACTION_FAILED",
+                }
+            )
+
+    if texts:
+        try:
+            vectors_np, expanded_doc_ids = S1Engine.vectorizer.encode_resumes(
+                texts,
+                doc_ids,
+            )
+            if vectors_np is None:
+                raise RuntimeError("向量化未返回结果")
+            S1Engine.faiss_engine.build_index(vectors_np, expanded_doc_ids)
+            if hasattr(S1Engine.faiss_engine, "save_index"):
+                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+            batch["processed"] += len(texts)
+            batch["succeeded"] += len(texts)
+        except Exception as e:
+            logger.error(f"❌ [入库向量化失败] batch_id={batch_id}: {e}")
+            batch["processed"] += len(texts)
+            batch["failed"] += len(texts)
+            batch["errors"].extend(
+                {
+                    "filename": filename,
+                    "reason": "INDEXING_FAILED",
+                }
+                for filename in pending_filenames
+            )
+
+    batch["status"] = "succeeded" if batch["succeeded"] > 0 else "failed"
+
+
+async def process_upload_batch(batch_id: str, saved_uploads: list[Any]):
+    async with S1_ENGINE_LOCK:
+        await asyncio.to_thread(
+            _process_upload_batch_sync,
+            batch_id,
+            saved_uploads,
+        )
+
+
+@app.get("/api/v1/database/batch/{batch_id}")
+async def get_batch_status(batch_id: str, request: Request):
+    batch = ACTIVE_BATCHES.get(batch_id)
+    if batch is None:
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="入库批次不存在",
+            error_type="BATCH_NOT_FOUND",
+        )
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="操作成功",
+        data={
+            "batch_id": batch_id,
+            "status": batch["status"],
+            "total": batch["total"],
+            "processed": batch["processed"],
+            "succeeded": batch["succeeded"],
+            "failed": batch["failed"],
+            "errors": batch["errors"],
+        },
+    )
+
+
 @app.post("/api/v1/database/upload")
-async def upload_database(request: Request, files: list[UploadFile] = File(...)):
-    logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始物理落盘与向量化...")
+async def upload_database(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+):
+    logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始安全落盘...")
     saved_uploads = []
     rejected = []
     seen_filenames = set()
@@ -488,26 +662,16 @@ async def upload_database(request: Request, files: list[UploadFile] = File(...))
             details=rejected,
         )
 
-    texts = []
-    doc_ids = []
-    for saved_upload in saved_uploads:
-        text = S1Engine.extractor.extract_text(saved_upload.path)
-        if text and len(text) > 20: 
-            texts.append(text)
-            doc_ids.append(saved_upload.internal_filename)
-            
-    if texts:
-    # 🚀 换成专门的批量分块编码器，优雅承接分块特征和一览表
-        vectors_np, expanded_doc_ids = S1Engine.vectorizer.encode_resumes(texts, doc_ids)
-        if vectors_np is not None:
-            S1Engine.faiss_engine.build_index(vectors_np, expanded_doc_ids)
-            try:
-                if hasattr(S1Engine.faiss_engine, 'save_index'):
-                    S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
-            except Exception as e:
-                logger.error(f"❌ FAISS 落盘失败: {e}")
-
     batch_id = f"BATCH_{uuid.uuid4().hex[:12].upper()}"
+    ACTIVE_BATCHES[batch_id] = {
+        "status": "queued",
+        "total": len(saved_uploads),
+        "processed": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "errors": [],
+    }
+    background_tasks.add_task(process_upload_batch, batch_id, saved_uploads)
     return api_response(
         request=request,
         status_code=202,
