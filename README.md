@@ -12,7 +12,7 @@ Nexus Core 是一个基于大模型的智能简历筛选系统，采用 **RAG �
 - **🖼️ 条带级 OCR + 兜底**: 长图切条带发送 Ollama，OCR 失败时自动回退 PyMuPDF 按坐标精准补字
 - **📐 滑动窗口分块 + Max-Pooling**: BGE 512 token 限制下，长简历重叠滑窗切片，检索时同简历多块取最高分，防止单人多块霸榜
 - **⚡ 异步并行流水线**: S3 阶段 asyncio.gather 同时评估全部候选人，整体耗时 ≈ 最慢单份
-- **🌊 SSE 流式推送**: 前端实时获取进度（向量检索 → OCR 中 → 推演中 → 完成），无白屏等待
+- **🌊 SSE 流式推送**: 支持进度、心跳、事件编号和成功/失败终态
 - **🛡️ Pydantic 类型清洗**: 入库前强制类型对齐，兼容大模型输出幻觉
 
 ## 🏗️ 架构概览
@@ -29,14 +29,14 @@ HR 提交 JD
          ▼
 ┌─────────────────────────┐
 │ S2 视觉引擎 (8002)       │  Ollama Docker (deepseek-ocr)
-│                         │  PDF → 条带图片 → Markdown 文本
+│                         │  直接 JSON，非法时保留 OCR 文本
 │                         │  含 PyMuPDF 精准兜底
 └────────┬────────────────┘
          │ 简历纯文本
          ▼
 ┌─────────────────────────┐
 │ S3 决策大脑 (8001)       │  Qwen2.5-7B-Instruct 本地推理
-│                         │  信息抽取 + 六维雷达评估 → JSON
+│                         │  直接路径只评分，回退路径抽取+评分
 └────────┬────────────────┘
          │
          ▼
@@ -98,6 +98,14 @@ bash scripts/start_all.sh
 # 停止
 bash scripts/stop_engines.sh
 ```
+
+无模型前端联调：
+
+```bash
+python -m uvicorn src.api.mock_app:app --host 127.0.0.1 --port 8000
+```
+
+固定 OpenAPI 位于 `artifacts/openapi.json`。
 
 ### 使用流程
 

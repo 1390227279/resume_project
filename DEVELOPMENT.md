@@ -193,6 +193,21 @@ nohup python src/stage3_decision/decision_agent.py > logs/s3_restart.log 2>&1 &
 
 ## 四、脚本使用说明
 
+### OpenAPI 与无模型 Mock
+
+不启动 FAISS、OCR 和 Qwen 也可与前端联调：
+
+```bash
+# 启动契约 Mock（端口 8000）
+python -m uvicorn src.api.mock_app:app --host 127.0.0.1 --port 8000
+
+# 重新生成固定 OpenAPI
+python scripts/export_openapi.py
+```
+
+固定文件位于 `artifacts/openapi.json`。Mock 内置任务 `TASK_MOCK_FAILED`，
+前端可用它验证失败状态和手动重试。Mock 只使用合成候选人，不读取本地简历和模型文件。
+
 ### `start_all.sh` — 一键启动
 
 ```bash
