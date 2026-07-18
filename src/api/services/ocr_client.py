@@ -1,8 +1,19 @@
 import httpx
-import asyncio
 import json
 from src.utils.logger import logger
-from src.api.schemas import ParsedResumeSchema, AIEvaluationSchema
+
+
+class AIModelServiceError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        error_type: str = "MODEL_SERVICE_UNAVAILABLE",
+        retryable: bool = True,
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+        self.retryable = retryable
+
 
 class AIModelClient:
     S2_VISION_URL = "http://127.0.0.1:8002/v1/extract_resume"
@@ -50,21 +61,29 @@ class AIModelClient:
                 resp.raise_for_status()
                 result = resp.json()
 
-                if result.get("code") == 200 and "data" in result:
+                data = result.get("data")
+                if result.get("code") == 200 and isinstance(data, dict):
                     logger.info("✅ [通信兵] S3 大脑完美完成【信息抽取与打分】！")
-                    return result["data"] # 此时 data 中包含 parsed_resume 和 ai_evaluation 两个大件
-                else:
-                    logger.error(f"❌ [通信兵] S3 业务报错: {result}")
-                    return cls._get_fallback_data()
-                    
-        except Exception as e:
+                    return data  # 包含 parsed_resume 和 ai_evaluation
+
+                logger.error(f"❌ [通信兵] S3 业务报错: code={result.get('code')}")
+                raise AIModelServiceError("决策模型服务返回失败")
+
+        except AIModelServiceError:
+            raise
+        except httpx.TimeoutException as e:
+            logger.error(f"❌ [通信兵] S3 请求超时: {e}")
+            raise AIModelServiceError(
+                "决策模型请求超时",
+                error_type="MODEL_TIMEOUT",
+            ) from e
+        except httpx.HTTPError as e:
             logger.error(f"❌ [通信兵] S3 网络/超时异常: {e}")
-            return cls._get_fallback_data()
-            
-    @classmethod
-    def _get_fallback_data(cls) -> dict:
-        """S3 彻底崩溃时的全局保底数据"""
-        return {
-            "parsed_resume": ParsedResumeSchema().model_dump(),
-            "ai_evaluation": AIEvaluationSchema().model_dump()
-        }
+            raise AIModelServiceError("决策模型服务不可用") from e
+        except Exception as e:
+            logger.error(f"❌ [通信兵] S3 响应解析异常: {e}")
+            raise AIModelServiceError(
+                "决策模型响应不合法",
+                error_type="MODEL_INVALID_RESPONSE",
+                retryable=False,
+            ) from e

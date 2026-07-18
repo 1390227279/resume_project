@@ -1,12 +1,11 @@
 import uvicorn
 import asyncio
-import json
 import uuid
 import os
 import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
 from fastapi import FastAPI, BackgroundTasks, HTTPException, UploadFile, File
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any
 from contextlib import asynccontextmanager
@@ -14,7 +13,15 @@ from contextlib import asynccontextmanager
 from src.utils.logger import logger
 from src.utils.gpu_monitor import VRAMMonitor
 from src.api.schemas import TaskSubmitRequest, CandidateData
-from src.api.services.ocr_client import AIModelClient
+from src.api.services.ocr_client import AIModelClient, AIModelServiceError
+from src.api.task_events import build_progress_event, build_terminal_event
+from src.api.upload_security import (
+    UploadValidationError,
+    configured_non_negative_int,
+    safe_display_filename,
+    save_pdf_upload,
+    validate_upload_metadata,
+)
 
 from src.stage1_recall.extractor import PDFExtractor
 from src.stage1_recall.vectorizer import ResumeVectorizer
@@ -23,6 +30,9 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
+MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB")
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH")
 
 class S1Engine:
     extractor = None
@@ -55,6 +65,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
     top_candidates = []
+    task.update({"status": "running"})
     
     try:
         # --- 漏斗 1: 极速召回 ---
@@ -150,9 +161,11 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         s3_results = await asyncio.gather(*s3_coros, return_exceptions=True)
 
         for idx, result in enumerate(s3_results):
-            if isinstance(result, Exception) or result is None:
+            if isinstance(result, Exception):
                 logger.error(f"[S3 并行请求失败] idx={idx}: {result}")
-                continue
+                raise result
+            if result is None:
+                raise AIModelServiceError("决策模型服务未返回结果")
             resume_id, s3_output = result
 
             ai_eval = s3_output.get("ai_evaluation", {})
@@ -161,21 +174,21 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             # 防崩溃护盾：大模型输出空字符串或类型错误时的全方位清洗
             if isinstance(ai_eval, dict):
                 try:
-                    ai_eval["overall_score"] = int(ai_eval.get("overall_score", 60))
+                    ai_eval["overall_score"] = int(ai_eval.get("overall_score", 0))
                 except (ValueError, TypeError):
-                    ai_eval["overall_score"] = 60
+                    ai_eval["overall_score"] = 0
 
                 radar = ai_eval.get("radar_dimensions", {})
                 if isinstance(radar, dict):
                     dims = ["technical", "experience", "education", "communication", "leadership", "stability"]
                     for dim in dims:
                         try:
-                            radar[dim] = int(radar.get(dim, 60))
+                            radar[dim] = int(radar.get(dim, 0))
                         except (ValueError, TypeError):
-                            radar[dim] = 60
+                            radar[dim] = 0
                     ai_eval["radar_dimensions"] = radar
                 else:
-                    ai_eval["radar_dimensions"] = {dim: 60 for dim in ["technical", "experience", "education", "communication", "leadership", "stability"]}
+                    ai_eval["radar_dimensions"] = {dim: 0 for dim in ["technical", "experience", "education", "communication", "leadership", "stability"]}
                     
             # 🚨 简历解析防崩溃护盾：强制保证 skills, education, work 是 List 类型
             if isinstance(parsed_res, dict):
@@ -197,11 +210,40 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
 
         # --- 收尾 ---
         top_candidates.sort(key=lambda x: x["ai_evaluation"].get("overall_score", 0), reverse=True)
-        task.update({"is_done": True, "results": top_candidates, "msg": "评估完成", "progress": 100})
+        task.update({
+            "status": "succeeded",
+            "stage": 4,
+            "is_done": True,
+            "results": top_candidates,
+            "msg": "评估完成",
+            "progress": 100,
+            "error": None,
+        })
 
+    except AIModelServiceError as e:
+        logger.error(f"❌ [流水线模型服务异常] {e}")
+        task.update({
+            "status": "failed",
+            "is_done": True,
+            "msg": str(e),
+            "error": {
+                "type": e.error_type,
+                "message": str(e),
+                "retryable": e.retryable,
+            },
+        })
     except Exception as e:
         logger.error(f"❌ [流水线异常] {e}")
-        task.update({"is_done": True, "msg": f"系统异常: {e}"})
+        task.update({
+            "status": "failed",
+            "is_done": True,
+            "msg": "任务处理失败",
+            "error": {
+                "type": "INTERNAL_ERROR",
+                "message": "任务处理失败",
+                "retryable": False,
+            },
+        })
     finally:
         logger.info(f"🧹 [{task_id}] 流水线结束，触发 V100 显存清理...")
         VRAMMonitor.check_and_clean(threshold_mb=28000)
@@ -209,7 +251,15 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
 @app.post("/api/v1/task/submit")
 async def submit_task(req: TaskSubmitRequest, background_tasks: BackgroundTasks):
     task_id = f"TASK_{uuid.uuid4().hex[:8].upper()}"
-    ACTIVE_TASKS[task_id] = {"stage": 0, "progress": 0, "is_done": False, "results": [], "msg": "初始化"}
+    ACTIVE_TASKS[task_id] = {
+        "status": "queued",
+        "stage": 0,
+        "progress": 0,
+        "is_done": False,
+        "results": [],
+        "msg": "初始化",
+        "error": None,
+    }
     background_tasks.add_task(pipeline_worker, task_id, req.jd_text, req.target_count)
     return {"code": 200, "msg": "引擎已启动", "data": {"task_id": task_id}}
 
@@ -221,48 +271,81 @@ async def stream_task_progress(task_id: str):
     async def event_generator():
         task = ACTIVE_TASKS[task_id]
         while not task.get("is_done", False):
-            payload = {
-                "stage": task.get("stage", 1),
-                "progress": task.get("progress", 0),
-                "msg": task.get("msg", ""),
-                "pool_stats": {"survived_count": 100 if task.get("stage") > 1 else 5000},
-            }
-            yield f"data: {json.dumps(payload)}\n\n"
+            yield build_progress_event(task_id, task)
             await asyncio.sleep(0.5)
-        yield f"data: {json.dumps({'stage': 3, 'progress': 100, 'msg': '全部完毕'})}\n\n"
+        yield build_terminal_event(task_id, task)
         
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @app.get("/api/v1/task/result/{task_id}")
 async def get_task_result(task_id: str):
-    if task_id not in ACTIVE_TASKS or not ACTIVE_TASKS[task_id]["is_done"]:
-        return {"code": 400, "msg": "任务未完成"}
-    return {"code": 200, "msg": "评估完成", "data": {"task_id": task_id, "top_candidates": ACTIVE_TASKS[task_id]["results"]}}
+    task = ACTIVE_TASKS.get(task_id)
+    if task is None:
+        return JSONResponse(
+            status_code=404,
+            content={"code": 404, "msg": "任务不存在", "data": None},
+        )
+    if task.get("status") == "failed":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": 409,
+                "msg": "任务失败",
+                "data": None,
+                "error": task.get("error"),
+            },
+        )
+    if task.get("status") != "succeeded":
+        return JSONResponse(
+            status_code=409,
+            content={"code": 409, "msg": "任务未完成", "data": None},
+        )
+    return {"code": 200, "msg": "评估完成", "data": {"task_id": task_id, "top_candidates": task["results"]}}
 
 @app.post("/api/v1/database/upload")
 async def upload_database(files: list[UploadFile] = File(...)):
     logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始物理落盘与向量化...")
-    saved_docs = []
-    for file in files:
-        if file.filename.lower().endswith('.pdf'):
-            if not os.path.exists(RAW_RESUME_DIR):
-                os.makedirs(RAW_RESUME_DIR)
-            file_path = os.path.join(RAW_RESUME_DIR, file.filename)
-            with open(file_path, "wb") as buffer:
-                import shutil
-                shutil.copyfileobj(file.file, buffer)
-            saved_docs.append(file_path)
-            
-    if not saved_docs:
-        return {"code": 400, "msg": "目前仅支持 PDF 格式"}
+    saved_uploads = []
+    rejected = []
+    seen_filenames = set()
+
+    for index, file in enumerate(files):
+        display_filename = safe_display_filename(file.filename)
+        try:
+            source_filename = validate_upload_metadata(file.filename, file.content_type)
+            normalized_filename = source_filename.casefold()
+            if normalized_filename in seen_filenames:
+                raise UploadValidationError("DUPLICATE_FILENAME")
+            if MAX_FILES_PER_BATCH > 0 and index >= MAX_FILES_PER_BATCH:
+                raise UploadValidationError("TOO_MANY_FILES")
+
+            saved_upload = await save_pdf_upload(
+                file,
+                RAW_RESUME_DIR,
+                max_size_bytes=MAX_FILE_SIZE_BYTES,
+            )
+            seen_filenames.add(normalized_filename)
+            saved_uploads.append(saved_upload)
+        except UploadValidationError as e:
+            rejected.append({"filename": display_filename, "reason": e.reason})
+
+    if not saved_uploads:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": 422,
+                "msg": "所有文件均被拒绝",
+                "data": {"accepted_count": 0, "rejected": rejected},
+            },
+        )
 
     texts = []
     doc_ids = []
-    for pdf_path in saved_docs:
-        text = S1Engine.extractor.extract_text(pdf_path)
+    for saved_upload in saved_uploads:
+        text = S1Engine.extractor.extract_text(saved_upload.path)
         if text and len(text) > 20: 
             texts.append(text)
-            doc_ids.append(os.path.basename(pdf_path)) 
+            doc_ids.append(saved_upload.internal_filename)
             
     if texts:
     # 🚀 换成专门的批量分块编码器，优雅承接分块特征和一览表
@@ -275,7 +358,19 @@ async def upload_database(files: list[UploadFile] = File(...)):
             except Exception as e:
                 logger.error(f"❌ FAISS 落盘失败: {e}")
 
-    return {"code": 200, "msg": "入库完成", "data": {"batch_id": "BATCH_UPLOAD", "count": len(doc_ids)}}
+    batch_id = f"BATCH_{uuid.uuid4().hex[:12].upper()}"
+    return JSONResponse(
+        status_code=202,
+        content={
+            "code": 202,
+            "msg": "文件已接收，正在入库",
+            "data": {
+                "batch_id": batch_id,
+                "accepted_count": len(saved_uploads),
+                "rejected": rejected,
+            },
+        },
+    )
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
