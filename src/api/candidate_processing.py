@@ -1,5 +1,7 @@
 from typing import Any, Mapping, Sequence
 
+from src.api.model_contract import QWEN_FALLBACK_SOURCE, S2ExtractionResult
+
 
 SAFE_MODEL_MESSAGES = {
     "MODEL_TIMEOUT": "模型服务请求超时",
@@ -7,6 +9,32 @@ SAFE_MODEL_MESSAGES = {
     "OCR_SERVICE_UNAVAILABLE": "OCR 服务不可用",
     "MODEL_INVALID_RESPONSE": "模型服务响应不合法",
 }
+
+
+def pdf_strip_fallback(
+    page_dict: dict[str, Any],
+    y0_pdf: float,
+    y1_pdf: float,
+) -> S2ExtractionResult:
+    fallback_lines = []
+    for block in page_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        block_top = block.get("bbox", (0, 0, 0, 0))[1]
+        block_bottom = block.get("bbox", (0, 0, 0, 0))[3]
+        if block_bottom < y0_pdf or block_top > y1_pdf:
+            continue
+        for line in block.get("lines", []):
+            line_text = " ".join(
+                span.get("text", "")
+                for span in line.get("spans", [])
+            ).strip()
+            if line_text:
+                fallback_lines.append(line_text)
+    return S2ExtractionResult(
+        parse_source=QWEN_FALLBACK_SOURCE,
+        raw_text="\n".join(fallback_lines),
+    )
 
 
 def scaled_progress(

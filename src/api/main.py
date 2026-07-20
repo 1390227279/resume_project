@@ -29,6 +29,7 @@ from src.api.candidate_processing import (
     aggregate_candidate_error,
     build_candidate_failure,
     candidate_summary,
+    pdf_strip_fallback,
     scaled_progress,
 )
 from src.api.model_contract import (
@@ -222,15 +223,29 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                 strip_path = os.path.join(tempfile.gettempdir(), strip_name)
                 crop.save(strip_path, "JPEG", quality=92)
 
+                ocr_failed = False
                 try:
                     extraction = await AIModelClient.call_vision_service(strip_path)
+                except AIModelServiceError as error:
+                    ocr_failed = True
+                    logger.warning(
+                        f"[P{page_num}S{strip_index}] OCR 请求失败，"
+                        f"使用 PDF 文本层兜底: error_type={error.error_type}"
+                    )
+                    extraction = S2ExtractionResult(
+                        parse_source=QWEN_FALLBACK_SOURCE,
+                        raw_text="",
+                    )
                 finally:
                     if os.path.exists(strip_path):
                         os.remove(strip_path)
 
                 if (
                     extraction.parsed_resume is None
-                    and len(extraction.raw_text.strip()) < 20
+                    and (
+                        ocr_failed
+                        or len(extraction.raw_text.strip()) < 20
+                    )
                 ):
                     logger.info(
                         f"[P{page_num}S{strip_index}] OCR 文本过短, "
@@ -238,21 +253,10 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                     )
                     y0_pdf = y0 / scale_y
                     y1_pdf = y1 / scale_y
-                    fallback_lines = []
-                    for block in page_dict.get("blocks", []):
-                        if block.get("type") != 0:
-                            continue
-                        block_y = block["bbox"][1]
-                        if y0_pdf <= block_y <= y1_pdf:
-                            for line in block.get("lines", []):
-                                line_text = " ".join(
-                                    span["text"]
-                                    for span in line.get("spans", [])
-                                )
-                                fallback_lines.append(line_text)
-                    extraction = S2ExtractionResult(
-                        parse_source=QWEN_FALLBACK_SOURCE,
-                        raw_text="\n".join(fallback_lines),
+                    extraction = pdf_strip_fallback(
+                        page_dict,
+                        y0_pdf,
+                        y1_pdf,
                     )
                 elif extraction.parsed_resume is not None:
                     logger.info(
