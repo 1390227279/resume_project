@@ -63,7 +63,8 @@ ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
 RESUME_SOURCE_FILENAMES: Dict[str, str] = {}
 S1_ENGINE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
-FAISS_INDEX_PATH = os.path.join(RAW_RESUME_DIR, "faiss_index.bin")
+VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
+FAISS_INDEX_PATH = os.path.join(VECTOR_DB_DIR, "faiss_index.bin")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)

@@ -1,32 +1,125 @@
+import json
+import os
+from typing import Dict, List
+
 import faiss
 import numpy as np
-from typing import List, Dict
+
 from src.utils.logger import logger
+
 
 class FAISSEngine:
     def __init__(self, dimension: int = 512, use_gpu: bool = True):
         self.dimension = dimension
         self.use_gpu = use_gpu and faiss.get_num_gpus() > 0
+        self._gpu_resources = None
         self.index = None
         self.doc_ids = []  # 扁平化维护所有分块对应的 parent_id 映射
         self._init_index()
+
+    def _move_to_runtime_device(self, cpu_index):
+        if not self.use_gpu:
+            return cpu_index
+        self._gpu_resources = faiss.StandardGpuResources()
+        return faiss.index_cpu_to_gpu(self._gpu_resources, 0, cpu_index)
 
     def _init_index(self):
         cpu_index = faiss.IndexFlatIP(self.dimension)
         if self.use_gpu:
             try:
-                res = faiss.StandardGpuResources()
-                self.index = faiss.index_cpu_to_gpu(res, 0, cpu_index)
+                self.index = self._move_to_runtime_device(cpu_index)
                 logger.info("✅ [S1] FAISS GPU 索引初始化完毕")
-            except Exception as e:
+            except Exception as error:
                 logger.warning(
                     f"⚠️ [S1] FAISS GPU 初始化失败，降级为 CPU 模式: "
-                    f"error_type={type(e).__name__}"
+                    f"error_type={type(error).__name__}"
                 )
+                self.use_gpu = False
+                self._gpu_resources = None
                 self.index = cpu_index
         else:
             self.index = cpu_index
             logger.info("✅ [S1] FAISS CPU 索引初始化完毕")
+
+    @staticmethod
+    def _metadata_path(index_path: str) -> str:
+        return f"{index_path}.meta.json"
+
+    def save_index(self, index_path: str) -> None:
+        """持久化 FAISS 索引及匿名内部 ID，不保存原始文件名。"""
+        if self.index is None:
+            raise RuntimeError("FAISS 索引尚未初始化")
+        if self.index.ntotal != len(self.doc_ids):
+            raise ValueError("FAISS 向量数量与内部 ID 数量不一致")
+
+        parent_dir = os.path.dirname(os.path.abspath(index_path))
+        os.makedirs(parent_dir, exist_ok=True)
+        metadata_path = self._metadata_path(index_path)
+        index_temp_path = f"{index_path}.tmp"
+        metadata_temp_path = f"{metadata_path}.tmp"
+
+        cpu_index = (
+            faiss.index_gpu_to_cpu(self.index)
+            if self.use_gpu
+            else self.index
+        )
+        metadata = {
+            "version": 1,
+            "dimension": self.dimension,
+            "doc_ids": list(self.doc_ids),
+        }
+
+        try:
+            faiss.write_index(cpu_index, index_temp_path)
+            with open(metadata_temp_path, "w", encoding="utf-8") as metadata_file:
+                json.dump(metadata, metadata_file, ensure_ascii=True)
+            os.replace(index_temp_path, index_path)
+            os.replace(metadata_temp_path, metadata_path)
+        finally:
+            for temp_path in (index_temp_path, metadata_temp_path):
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+
+        logger.info(
+            f"💾 [S1] FAISS 索引已持久化，向量数量: {self.index.ntotal}"
+        )
+
+    def load_index(self, index_path: str) -> None:
+        """恢复索引并校验维度、向量数量和匿名内部 ID 映射。"""
+        metadata_path = self._metadata_path(index_path)
+        if not os.path.isfile(index_path) or not os.path.isfile(metadata_path):
+            raise FileNotFoundError("FAISS 索引或元数据文件不存在")
+
+        cpu_index = faiss.read_index(index_path)
+        with open(metadata_path, "r", encoding="utf-8") as metadata_file:
+            metadata = json.load(metadata_file)
+
+        doc_ids = metadata.get("doc_ids")
+        if metadata.get("version") != 1:
+            raise ValueError("不支持的 FAISS 元数据版本")
+        if metadata.get("dimension") != self.dimension or cpu_index.d != self.dimension:
+            raise ValueError("FAISS 索引维度与运行配置不一致")
+        if not isinstance(doc_ids, list) or not all(
+            isinstance(doc_id, str) and doc_id for doc_id in doc_ids
+        ):
+            raise ValueError("FAISS 内部 ID 元数据不合法")
+        if cpu_index.ntotal != len(doc_ids):
+            raise ValueError("FAISS 向量数量与内部 ID 数量不一致")
+
+        try:
+            self.index = self._move_to_runtime_device(cpu_index)
+        except Exception as error:
+            logger.warning(
+                "⚠️ [S1] FAISS 索引无法恢复到 GPU，降级为 CPU: "
+                f"error_type={type(error).__name__}"
+            )
+            self.use_gpu = False
+            self._gpu_resources = None
+            self.index = cpu_index
+        self.doc_ids = doc_ids
+        logger.info(
+            f"📂 [S1] FAISS 索引恢复完成，向量数量: {self.index.ntotal}"
+        )
 
     def build_index(self, vectors: np.ndarray, ids: List[str]):
         """
@@ -35,9 +128,11 @@ class FAISSEngine:
         if vectors.shape[1] != self.dimension:
             raise ValueError(f"向量维度不匹配: 期望 {self.dimension}, 实际 {vectors.shape[1]}")
             
-        self.doc_ids.extend(ids)
+        if len(vectors) != len(ids):
+            raise ValueError("向量数量与内部 ID 数量不一致")
         faiss_vectors = np.ascontiguousarray(vectors, dtype=np.float32)
         self.index.add(faiss_vectors)
+        self.doc_ids.extend(ids)
         logger.info(f"📥 [S1] 成功向 FAISS 添加 {len(ids)} 个文本分块，当前库内总片段数: {self.index.ntotal}")
 
     def search(self, query_vector: np.ndarray, top_k: int = 10) -> List[Dict]:
