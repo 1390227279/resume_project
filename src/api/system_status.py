@@ -3,6 +3,8 @@ from typing import Any
 
 import httpx
 
+from src.stage2_vision.runtime_config import configured_ocr_model
+
 
 S2_OPENAPI_URL = "http://127.0.0.1:8002/openapi.json"
 S3_OPENAPI_URL = "http://127.0.0.1:8001/openapi.json"
@@ -43,7 +45,7 @@ async def collect_service_status(recall_ready: bool) -> dict[str, str]:
 
     ocr_ready = s2_openapi is not None and _ollama_has_model(
         ollama_tags,
-        "deepseek-ocr",
+        configured_ocr_model(),
     )
     return {
         "gateway": "up",

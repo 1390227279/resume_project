@@ -11,6 +11,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.utils.logger import setup_logger
+from src.stage2_vision.runtime_config import configured_ocr_model
 
 logger = setup_logger(name="S2_Inference", filename="s2_inference.log")
 
@@ -40,11 +41,12 @@ async def _generate_ocr(
     img_b64: str,
     prompt: str,
     num_predict: int,
+    model_name: str,
 ) -> str:
     response = await client.post(
         OLLAMA_URL,
         json={
-            "model": "deepseek-ocr",
+            "model": model_name,
             "prompt": prompt,
             "images": [img_b64],
             "stream": False,
@@ -67,6 +69,7 @@ async def extract_single_page_b64(img_b64: str) -> str:
     优先尝试直接 JSON；若 DeepSeek-OCR 因复杂提示词返回空内容，自动使用
     已验证兼容的纯 OCR 提示词，交由现有 Qwen 回退路径完成结构化。
     """
+    model_name = configured_ocr_model()
     async with httpx.AsyncClient(timeout=120.0) as client:
         try:
             direct_output = await _generate_ocr(
@@ -74,6 +77,7 @@ async def extract_single_page_b64(img_b64: str) -> str:
                 img_b64,
                 DIRECT_JSON_PROMPT,
                 num_predict=4096,
+                model_name=model_name,
             )
             logger.info(
                 "[OCR 直接 JSON 输出] "
@@ -88,6 +92,7 @@ async def extract_single_page_b64(img_b64: str) -> str:
                 img_b64,
                 OCR_TEXT_PROMPT,
                 num_predict=4096,
+                model_name=model_name,
             )
             logger.info(
                 "[OCR 纯文本输出] "

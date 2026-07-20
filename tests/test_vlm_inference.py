@@ -1,4 +1,5 @@
 import unittest
+import os
 from unittest.mock import patch
 
 from src.stage2_vision import vlm_inference
@@ -70,6 +71,20 @@ class VLMInferenceTestCase(unittest.IsolatedAsyncioTestCase):
         with patch.object(vlm_inference.httpx, "AsyncClient", FakeAsyncClient):
             with self.assertRaisesRegex(RuntimeError, "直接 JSON 与纯文本输出均为空"):
                 await vlm_inference.extract_single_page_b64("image-base64")
+
+    async def test_configured_adapter_model_is_sent_to_ollama(self):
+        FakeAsyncClient.responses = [{"response": "adapter output"}]
+
+        with patch.dict(
+            os.environ,
+            {"RESUME_OCR_MODEL": "deepseek-ocr-adapter:v1"},
+            clear=True,
+        ):
+            with patch.object(vlm_inference.httpx, "AsyncClient", FakeAsyncClient):
+                await vlm_inference.extract_single_page_b64("image-base64")
+
+        payload = FakeAsyncClient.requests[0][1]["json"]
+        self.assertEqual(payload["model"], "deepseek-ocr-adapter:v1")
 
 
 if __name__ == "__main__":

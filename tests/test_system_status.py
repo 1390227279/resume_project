@@ -1,4 +1,5 @@
 import unittest
+import os
 from unittest.mock import patch
 
 from src.api import system_status
@@ -63,6 +64,26 @@ class SystemStatusTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(services["recall"], "down")
         self.assertEqual(services["ocr"], "down")
         self.assertEqual(services["decision"], "up")
+
+    async def test_health_uses_configured_adapter_model(self):
+        FakeAsyncClient.responses = {
+            system_status.S2_OPENAPI_URL: {"openapi": "3.1.0"},
+            system_status.S3_OPENAPI_URL: {"openapi": "3.1.0"},
+            system_status.OLLAMA_TAGS_URL: {
+                "models": [{"name": "deepseek-ocr-adapter:v1"}],
+            },
+        }
+        with patch.dict(
+            os.environ,
+            {"RESUME_OCR_MODEL": "deepseek-ocr-adapter:v1"},
+            clear=True,
+        ):
+            with patch.object(system_status.httpx, "AsyncClient", FakeAsyncClient):
+                services = await system_status.collect_service_status(
+                    recall_ready=True
+                )
+
+        self.assertEqual(services["ocr"], "up")
 
 
 if __name__ == "__main__":
