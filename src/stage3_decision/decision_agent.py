@@ -6,7 +6,6 @@ import yaml
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from pydantic import BaseModel, model_validator
-from transformers import AutoModelForCausalLM, AutoTokenizer
 from src.api.model_contract import (
     extract_first_json_object,
     validate_ai_evaluation_output,
@@ -19,6 +18,8 @@ logger = setup_logger(name="S3_Decision", filename="s3.log")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     logger.info(f"🚀 [Decision Agent] 正在将决策大模型载入 {ModelEngine.device} 显存...")
     model_path = os.path.join(PROJECT_ROOT, "models", ModelEngine.model_name)
 
@@ -33,6 +34,9 @@ async def lifespan(app: FastAPI):
     logger.info("✅ [Decision Agent] 架构升级：已开启【大模型信息抽取(IE) + 逻辑推演】双核模式！")
     yield
     logger.info("🛑 [Decision Agent] 正在释放显存...")
+    ModelEngine.model = None
+    ModelEngine.tokenizer = None
+    torch.cuda.empty_cache()
 
 app = FastAPI(title="Stage 3: Decision Agent (IE & CoT Mode)", lifespan=lifespan)
 
@@ -54,6 +58,44 @@ class ModelEngine:
     device = system_config.get("hardware", {}).get("device", "cuda:1")
     model_name = system_config.get("model", {}).get("name", "qwen-7b-chat")
 
+
+FALLBACK_SYSTEM_PROMPT = """你是一个严谨的 HR 专家和技术面试官。
+请根据岗位需求和候选人简历原始文本，同时完成信息抽取与匹配评估。
+只返回一个合法 JSON 对象，不得返回 Markdown、解释、思维过程或额外字段。
+字段名称必须严格保持如下形式，禁止将 work.name 改成 company：
+{
+  "parsed_resume": {
+    "basics": {"name": "", "label": "", "email": "", "phone": ""},
+    "education": [{"institution": "", "area": "", "studyType": "", "startDate": "", "endDate": ""}],
+    "work": [{"name": "", "position": "", "startDate": "", "endDate": "", "summary": ""}],
+    "skills": [{"name": "", "keywords": []}]
+  },
+  "ai_evaluation": {
+    "overall_score": 0,
+    "radar_dimensions": {
+      "technical": 0, "experience": 0, "education": 0,
+      "communication": 0, "leadership": 0, "stability": 0
+    },
+    "pros": [], "cons": [], "advice": ""
+  }
+}
+所有分数必须是 0 至 100 的整数。缺失事实使用空字符串或空数组，禁止猜测。"""
+
+STRUCTURED_SYSTEM_PROMPT = """你是一个严谨的 HR 专家和技术面试官。
+输入已经是通过 Schema 校验的结构化简历，你只负责根据岗位需求评分，不得改写简历事实。
+只返回一个合法 JSON 对象，不得返回 Markdown、解释或思维过程：
+{
+  "ai_evaluation": {
+    "overall_score": 0,
+    "radar_dimensions": {
+      "technical": 0, "experience": 0, "education": 0,
+      "communication": 0, "leadership": 0, "stability": 0
+    },
+    "pros": [], "cons": [], "advice": ""
+  }
+}
+所有分数必须是 0 至 100 的整数。"""
+
 # 🚨 契约修改：网关现在直接传原始文本过来，不再传 dict
 class EvaluateRequest(BaseModel):
     jd_text: str
@@ -66,41 +108,9 @@ class EvaluateRequest(BaseModel):
             raise ValueError("简历文本和结构化简历不能同时为空")
         return self
 
-@app.post("/v1/evaluate")
-async def evaluate_candidate(req: EvaluateRequest):
-    # 🚨 革命性升级：让大模型同时承担【信息结构化提取】和【简历推演打分】双重任务
-    system_prompt = """你是一个世界顶级的HR专家和技术面试官。
-请根据提供的【岗位需求】和【候选人简历原始文本】，完成两项核心任务：
-1. 信息抽取：从杂乱的简历文本中，精准提取候选人的基本信息、教育、工作经历和技能。
-2. 深度评估：对比岗位需求进行多维度打分，并推演离职风险和优缺点。
 
-严格按照如下 JSON 格式输出最终结论（绝对不能包含任何 Markdown 标记或解释废话）：
-{
-  "parsed_resume": {
-    "basics": {"name": "真实姓名", "email": "真实邮箱", "phone": "真实电话"},
-    "education": [{"institution": "大学名称", "studyType": "学历", "area": "专业"}],
-    "work": [{"company": "公司名称", "position": "职位名称", "summary": "核心工作内容"}],
-    "skills": [{"name": "核心技术栈", "keywords": ["技能1", "技能2"]}]
-  },
-  "ai_evaluation": {
-    "overall_score": 85,
-    "radar_dimensions": {
-      "technical": 90, "experience": 80, "education": 85,
-      "communication": 88, "leadership": 70, "stability": 80
-    },
-    "pros": ["优势1", "优势2"],
-    "cons": ["风险1", "不足1"],
-    "advice": "给面试官的一段核心考察建议"
-  }
-}
-注意：必须严格输出合法且包含这两个主键的 JSON！如果简历中确实没有某项内容，请填入空字符串或空列表。"""
-    
+def build_evaluation_prompts(req: EvaluateRequest) -> tuple[str, str]:
     if req.parsed_resume is not None:
-        system_prompt = """你是一个严谨的 HR 专家和技术面试官。
-输入已经是通过 Schema 校验的结构化简历，你只负责根据岗位需求评分，不得改写简历事实。
-严格返回包含 ai_evaluation 的 JSON，分数必须是 0 至 100 的整数，不得包含 Markdown 或解释文字。
-ai_evaluation 必须包含 overall_score、radar_dimensions、pros、cons、advice；
-radar_dimensions 必须包含 technical、experience、education、communication、leadership、stability。"""
         structured_resume = json.dumps(
             req.parsed_resume.model_dump(),
             ensure_ascii=False,
@@ -108,10 +118,20 @@ radar_dimensions 必须包含 technical、experience、education、communication
         user_prompt = (
             f"【岗位需求】\n{req.jd_text}\n\n"
             f"【结构化简历】\n{structured_resume}\n\n"
-            "请只输出 ai_evaluation JSON："
+            "请只输出规定的 ai_evaluation JSON。"
         )
-    else:
-        user_prompt = f"【岗位需求】\n{req.jd_text}\n\n【候选人简历原始文本】\n{req.resume_text}\n\n请开始抽取与推演，并输出严格的 JSON："
+        return STRUCTURED_SYSTEM_PROMPT, user_prompt
+
+    user_prompt = (
+        f"【岗位需求】\n{req.jd_text}\n\n"
+        f"【候选人简历原始文本】\n{req.resume_text}\n\n"
+        "请只输出规定的 parsed_resume 与 ai_evaluation JSON。"
+    )
+    return FALLBACK_SYSTEM_PROMPT, user_prompt
+
+@app.post("/v1/evaluate")
+async def evaluate_candidate(req: EvaluateRequest):
+    system_prompt, user_prompt = build_evaluation_prompts(req)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -125,9 +145,10 @@ radar_dimensions 必须包含 technical、experience、education、communication
         # 放宽限制，让模型有充足空间写完两块数据
         generated_ids = ModelEngine.model.generate(
             model_inputs.input_ids,
-            max_new_tokens=2048,  
-            temperature=0.2,
-            top_p=0.8
+            attention_mask=model_inputs.attention_mask,
+            max_new_tokens=1536,
+            do_sample=False,
+            pad_token_id=ModelEngine.tokenizer.eos_token_id,
         )
         
         generated_ids = [
