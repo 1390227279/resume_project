@@ -39,15 +39,20 @@ def build_progress_event(
     event_id: int | None = None,
 ) -> str:
     stage = task.get("stage", 0)
-    survived_count = 100 if isinstance(stage, int) and stage > 1 else 5000
+    stage_index = stage if isinstance(stage, int) else {
+        name: index for index, name in STAGE_NAMES.items()
+    }.get(stage, 0)
     payload = {
         "task_id": task_id,
         "status": task.get("status", "running"),
         "stage": stage_name(stage),
+        "stage_index": stage_index,
+        "stage_total": 3,
         "progress": task.get("progress", 0),
         "msg": task.get("msg", ""),
-        "pool_stats": {"survived_count": survived_count},
     }
+    if task.get("pool_stats") is not None:
+        payload["pool_stats"] = dict(task["pool_stats"])
     return encode_sse_event("progress", payload, event_id=event_id)
 
 

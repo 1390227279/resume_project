@@ -292,6 +292,13 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             jd_vector_np = jd_tensor.cpu().numpy() if hasattr(jd_tensor, 'cpu') else jd_tensor.numpy()
             search_results = S1Engine.faiss_engine.search(jd_vector_np, top_k=target_count)
         recalled_filenames = [res["resume_id"] for res in search_results]
+        indexed_resume_ids = set(
+            getattr(S1Engine.faiss_engine, "doc_ids", [])
+        )
+        task["pool_stats"] = {
+            "initial_count": len(indexed_resume_ids),
+            "survived_count": len(recalled_filenames),
+        }
         
         if not recalled_filenames:
             raise ValueError("FAISS 检索结果为空！请确认是否已入库简历。")
@@ -728,6 +735,8 @@ async def get_task_status(task_id: str, request: Request):
     if task.get("candidate_summary") is not None:
         data["summary"] = task["candidate_summary"]
         data["errors"] = task.get("candidate_errors", [])
+    if task.get("pool_stats") is not None:
+        data["pool_stats"] = task["pool_stats"]
     return api_response(
         request=request,
         status_code=200,

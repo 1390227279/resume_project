@@ -44,7 +44,13 @@ class TaskEventsTestCase(unittest.TestCase):
     def test_progress_event_has_named_stage_and_status(self):
         event = build_progress_event(
             "TASK_TEST",
-            {"status": "running", "stage": 2, "progress": 45, "msg": "OCR"},
+            {
+                "status": "running",
+                "stage": 2,
+                "progress": 45,
+                "msg": "OCR",
+                "pool_stats": {"initial_count": 8, "survived_count": 3},
+            },
         )
 
         self.assertTrue(event.startswith("event: progress\n"))
@@ -52,7 +58,21 @@ class TaskEventsTestCase(unittest.TestCase):
         self.assertEqual(payload["task_id"], "TASK_TEST")
         self.assertEqual(payload["status"], "running")
         self.assertEqual(payload["stage"], "ocr")
+        self.assertEqual(payload["stage_index"], 2)
+        self.assertEqual(payload["stage_total"], 3)
         self.assertEqual(payload["progress"], 45)
+        self.assertEqual(
+            payload["pool_stats"],
+            {"initial_count": 8, "survived_count": 3},
+        )
+
+    def test_progress_event_does_not_invent_pool_statistics(self):
+        event = build_progress_event(
+            "TASK_TEST",
+            {"status": "running", "stage": 1, "progress": 10},
+        )
+
+        self.assertNotIn("pool_stats", event_payload(event))
 
     def test_failed_terminal_event_preserves_failure(self):
         error = {

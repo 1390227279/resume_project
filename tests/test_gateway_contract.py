@@ -137,6 +137,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.S1Engine.vectorizer = Mock()
         gateway.S1Engine.vectorizer.encode.return_value = tensor
         gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = list(resume_ids)
         gateway.S1Engine.faiss_engine.search.return_value = [
             {"resume_id": resume_id, "score": 1.0}
             for resume_id in resume_ids
