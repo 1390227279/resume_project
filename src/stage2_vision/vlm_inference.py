@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 import os
-import sys
-import base64
 import re
+import sys
+
 import httpx
 
 # 绝对路径保护
@@ -15,6 +15,7 @@ from src.utils.logger import setup_logger
 logger = setup_logger(name="S2_Inference", filename="s2_inference.log")
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
+OCR_TEXT_PROMPT = "Extract the text in the image."
 DIRECT_JSON_PROMPT = """Extract the resume into JSON.
 Return only one JSON object with exactly these top-level fields:
 {
@@ -27,33 +28,77 @@ Use empty strings or empty arrays for missing facts. Never guess missing informa
 Do not return Markdown fences or explanatory text."""
 
 
+def _clean_ocr_output(raw_text: str) -> str:
+    """剔除 DeepSeek-OCR 可能返回的定位标签，但保留正文。"""
+    clean_text = re.sub(r"<\|.*?\|>", "", raw_text)
+    clean_text = re.sub(r"\[\[.*?\]\]", "", clean_text)
+    return clean_text.strip()
+
+
+async def _generate_ocr(
+    client: httpx.AsyncClient,
+    img_b64: str,
+    prompt: str,
+    num_predict: int,
+) -> str:
+    response = await client.post(
+        OLLAMA_URL,
+        json={
+            "model": "deepseek-ocr",
+            "prompt": prompt,
+            "images": [img_b64],
+            "stream": False,
+            "think": False,
+            "options": {"num_predict": num_predict},
+        },
+    )
+    response.raise_for_status()
+    result = response.json()
+    raw_text = result.get("response") or ""
+    if not isinstance(raw_text, str):
+        raise RuntimeError("Ollama OCR 响应中的 response 不是文本")
+    return _clean_ocr_output(raw_text)
+
+
 async def extract_single_page_b64(img_b64: str) -> str:
     """
-    接收单页图片的 Base64 数据，异步呼叫 Ollama 容器推理并清洗坐标
-    """
-    payload = {
-        "model": "deepseek-ocr",
-        "prompt": DIRECT_JSON_PROMPT,
-        "images": [img_b64],
-        "stream": False,
-        "options": {
-            "num_predict": 16384
-        }
-    }
+    接收单页图片的 Base64 数据。
 
+    优先尝试直接 JSON；若 DeepSeek-OCR 因复杂提示词返回空内容，自动使用
+    已验证兼容的纯 OCR 提示词，交由现有 Qwen 回退路径完成结构化。
+    """
     async with httpx.AsyncClient(timeout=120.0) as client:
         try:
-            response = await client.post(OLLAMA_URL, json=payload)
-            response.raise_for_status()
-            result = response.json()
-            raw_text = result.get("response", "")
+            direct_output = await _generate_ocr(
+                client,
+                img_b64,
+                DIRECT_JSON_PROMPT,
+                num_predict=4096,
+            )
+            logger.info(
+                "[OCR 直接 JSON 输出] "
+                f"text_length={len(direct_output)}"
+            )
+            if direct_output:
+                return direct_output
 
-            logger.info(f"[OCR 原始输出] text_length={len(raw_text)}")
-
-            # 数据脱水层：剔除所有的 <|ref|> 和 [[坐标]] 锚点
-            clean_markdown = re.sub(r'<\|.*?\|>', '', raw_text)
-            clean_markdown = re.sub(r'\[\[.*?\]\]', '', clean_markdown)
-            return clean_markdown.strip()
-        except Exception as e:
-            logger.error(f"❌ [Ollama 推理异常] error_type={type(e).__name__}")
+            logger.warning("[OCR 提示词回退] direct_json_empty=True")
+            text_output = await _generate_ocr(
+                client,
+                img_b64,
+                OCR_TEXT_PROMPT,
+                num_predict=4096,
+            )
+            logger.info(
+                "[OCR 纯文本输出] "
+                f"text_length={len(text_output)}"
+            )
+            if not text_output:
+                raise RuntimeError("DeepSeek-OCR 直接 JSON 与纯文本输出均为空")
+            return text_output
+        except Exception as error:
+            logger.error(
+                "❌ [Ollama 推理异常] "
+                f"error_type={type(error).__name__}"
+            )
             raise
