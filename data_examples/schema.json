@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/parsed_resume.schema.json",
+  "title": "Unified Parsed Resume Schema",
+  "description": "Unified resume JSON schema used for OCR/direct parsing experiments. Missing strings must be empty strings and missing lists must be empty arrays.",
+  "type": "object",
+  "required": ["parsed_resume"],
+  "additionalProperties": false,
+  "properties": {
+    "parsed_resume": {
+      "type": "object",
+      "required": ["basics", "education", "work", "skills"],
+      "additionalProperties": false,
+      "properties": {
+        "basics": {
+          "type": "object",
+          "required": ["name", "label", "email", "phone"],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "phone": {
+              "type": "string"
+            }
+          }
+        },
+        "education": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["institution", "area", "studyType", "startDate", "endDate"],
+            "additionalProperties": false,
+            "properties": {
+              "institution": {
+                "type": "string"
+              },
+              "area": {
+                "type": "string"
+              },
+              "studyType": {
+                "type": "string"
+              },
+              "startDate": {
+                "type": "string"
+              },
+              "endDate": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "work": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "position", "startDate", "endDate", "summary"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "position": {
+                "type": "string"
+              },
+              "startDate": {
+                "type": "string"
+              },
+              "endDate": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "keywords"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "keywords": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
