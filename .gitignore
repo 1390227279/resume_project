@@ -18,6 +18,7 @@ pip-delete-this-directory.txt
 # 2. 敏感配置与密钥 (绝对不能提交！)
 .env
 .env.*
+!.env.example
 *.pem
 secrets.json
 config/local_settings.py

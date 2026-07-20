@@ -31,6 +31,22 @@ log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $1"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
 log_step()  { echo -e "${BLUE}▶${NC} $1"; }
 
+# ── 加载项目环境变量 ──────────────────────────────────────────
+ENV_FILE="$PROJECT_ROOT/.env"
+if [[ -f "$ENV_FILE" ]]; then
+    if [[ ! -r "$ENV_FILE" ]]; then
+        log_error "环境配置不可读: $ENV_FILE"
+        exit 1
+    fi
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+    log_info "已加载环境配置: $ENV_FILE"
+else
+    log_warn "未找到 $ENV_FILE，将使用代码默认值"
+fi
+
 # ── 模式判断 ──────────────────────────────────────────────
 DEV_MODE=false
 FORCE_KILL=false
