@@ -89,15 +89,27 @@ docker exec ollama_s2 ollama pull deepseek-ocr
 ### 启动服务
 
 ```bash
+# 服务器正式目录
+cd /root/resume
+conda activate resume_ai
+
+# 首次部署时创建本地配置；.env 不会提交到 Git
+test -f .env || install -m 600 .env.example .env
+
 # 开发模式（前台 + 热重载，Ctrl+C 一键停止）
 bash scripts/start_all.sh --dev
 
 # 生产模式（后台运行）
 bash scripts/start_all.sh
 
-# 停止
+# 查看统一健康状态
+curl http://127.0.0.1:8000/api/v1/system/health
+
+# 只停止本项目 PID 文件记录且身份匹配的进程
 bash scripts/stop_engines.sh
 ```
+
+启动脚本会自动加载 `.env`，在 GPU 已被占用或服务端口冲突时安全退出，并在三个服务全部通过健康检查后才报告成功。停止脚本不会按端口杀进程，也不会关闭共享的 `ollama_s2` 容器。
 
 无模型前端联调：
 
