@@ -87,6 +87,21 @@ class MockAPITestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["data"]["retry_of"], failed_task_id)
         self.assertNotEqual(body["data"]["task_id"], failed_task_id)
 
+    async def test_seeded_failed_task_streams_failed_terminal_event(self):
+        failed_task_id = seed_failed_task()
+
+        stream_response = await stream_task_progress(
+            failed_task_id,
+            make_request(f"/api/v1/task/stream/{failed_task_id}"),
+        )
+        events = [event async for event in stream_response.body_iterator]
+
+        self.assertEqual(len(events), 1)
+        self.assertIn("event: failed", events[0])
+        self.assertNotIn("event: completed", events[0])
+        self.assertIn('"retryable":true', events[0])
+        self.assertEqual(MOCK_TASKS[failed_task_id]["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

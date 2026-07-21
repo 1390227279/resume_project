@@ -164,9 +164,20 @@ async def get_system_capabilities(request: Request):
     )
 
 
+async def process_mock_batch(batch_id: str):
+    batch = MOCK_BATCHES[batch_id]
+    batch["status"] = "running"
+    for _ in range(batch["total"]):
+        await asyncio.sleep(0.8)
+        batch["processed"] += 1
+        batch["succeeded"] += 1
+    batch["status"] = "succeeded"
+
+
 @app.post("/api/v1/database/upload")
 async def upload_database(
     request: Request,
+    background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
 ):
     accepted = []
@@ -195,13 +206,14 @@ async def upload_database(
     batch_id = f"BATCH_MOCK_{uuid.uuid4().hex[:8].upper()}"
     MOCK_BATCHES[batch_id] = {
         "batch_id": batch_id,
-        "status": "succeeded",
+        "status": "queued",
         "total": len(accepted),
-        "processed": len(accepted),
-        "succeeded": len(accepted),
+        "processed": 0,
+        "succeeded": 0,
         "failed": 0,
         "errors": [],
     }
+    background_tasks.add_task(process_mock_batch, batch_id)
     return api_response(
         request,
         202,
@@ -253,6 +265,14 @@ async def stream_task_progress(task_id: str, request: Request):
         return error_response(request, 404, "任务不存在", "TASK_NOT_FOUND")
 
     async def events():
+        if task.get("is_done", False):
+            yield build_terminal_event(
+                task_id,
+                task,
+                event_id=next_event_id(task),
+            )
+            return
+
         stages = [
             ("running", 1, 25, "召回完成"),
             ("running", 2, 70, "简历解析完成"),
@@ -270,7 +290,7 @@ async def stream_task_progress(task_id: str, request: Request):
                 task,
                 event_id=next_event_id(task),
             )
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(1)
 
         yield build_heartbeat_event(
             task_id,
