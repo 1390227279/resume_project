@@ -1,11 +1,30 @@
 import unittest
 
+import torch
+
 from src.stage3_decision.decision_agent import (
     EvaluateRequest,
     FALLBACK_SYSTEM_PROMPT,
     STRUCTURED_SYSTEM_PROMPT,
     build_evaluation_prompts,
+    prepare_model_inputs,
 )
+
+
+class FakeBatch(dict):
+    def __getattr__(self, name):
+        return self[name]
+
+    def to(self, device):
+        return self
+
+
+class FakeTokenizer:
+    def __call__(self, texts, return_tensors):
+        return FakeBatch(
+            input_ids=torch.arange(20).reshape(1, 20),
+            attention_mask=torch.ones((1, 20), dtype=torch.long),
+        )
 
 
 class DecisionPromptContractTestCase(unittest.TestCase):
@@ -45,6 +64,18 @@ class DecisionPromptContractTestCase(unittest.TestCase):
     def test_request_rejects_missing_resume_content(self):
         with self.assertRaises(ValueError):
             EvaluateRequest(jd_text="Python backend")
+
+    def test_model_input_budget_keeps_prompt_beginning_and_ending(self):
+        result = prepare_model_inputs(
+            FakeTokenizer(),
+            "synthetic prompt",
+            "cpu",
+            max_input_tokens=8,
+        )
+
+        self.assertEqual(result.input_ids.shape[-1], 8)
+        self.assertEqual(result.input_ids.tolist(), [[0, 1, 2, 3, 4, 5, 18, 19]])
+        self.assertEqual(result.attention_mask.shape[-1], 8)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import unittest
 import os
+import json
 from unittest.mock import patch
 
 from src.stage2_vision import vlm_inference
@@ -40,16 +41,45 @@ class VLMInferenceTestCase(unittest.IsolatedAsyncioTestCase):
         FakeAsyncClient.requests = []
 
     async def test_direct_json_result_is_returned_without_fallback(self):
-        FakeAsyncClient.responses = [{"response": '{"basics": {}}'}]
+        direct_resume = {
+            "basics": {"name": "", "label": "", "email": "", "phone": ""},
+            "education": [],
+            "work": [],
+            "skills": [],
+        }
+        direct_output = json.dumps(direct_resume)
+        FakeAsyncClient.responses = [{"response": direct_output}]
 
         with patch.object(vlm_inference.httpx, "AsyncClient", FakeAsyncClient):
             result = await vlm_inference.extract_single_page_b64("image-base64")
 
-        self.assertEqual(result, '{"basics": {}}')
+        self.assertEqual(result, direct_output)
         self.assertEqual(len(FakeAsyncClient.requests), 1)
         payload = FakeAsyncClient.requests[0][1]["json"]
         self.assertEqual(payload["prompt"], vlm_inference.DIRECT_JSON_PROMPT)
         self.assertFalse(payload["think"])
+        self.assertEqual(
+            payload["options"]["num_predict"],
+            vlm_inference.DIRECT_JSON_NUM_PREDICT,
+        )
+
+    async def test_nonempty_invalid_json_uses_text_fallback(self):
+        FakeAsyncClient.responses = [
+            {"response": '{"basics": {'},
+            {"response": "Candidate with Python experience"},
+        ]
+
+        with patch.object(vlm_inference.httpx, "AsyncClient", FakeAsyncClient):
+            result = await vlm_inference.extract_single_page_b64("image-base64")
+
+        self.assertEqual(result, "Candidate with Python experience")
+        self.assertEqual(len(FakeAsyncClient.requests), 2)
+        fallback_payload = FakeAsyncClient.requests[1][1]["json"]
+        self.assertEqual(fallback_payload["prompt"], vlm_inference.OCR_TEXT_PROMPT)
+        self.assertEqual(
+            fallback_payload["options"]["num_predict"],
+            vlm_inference.OCR_TEXT_NUM_PREDICT,
+        )
 
     async def test_empty_direct_json_uses_compatible_text_prompt(self):
         FakeAsyncClient.responses = [
@@ -73,7 +103,10 @@ class VLMInferenceTestCase(unittest.IsolatedAsyncioTestCase):
                 await vlm_inference.extract_single_page_b64("image-base64")
 
     async def test_configured_adapter_model_is_sent_to_ollama(self):
-        FakeAsyncClient.responses = [{"response": "adapter output"}]
+        FakeAsyncClient.responses = [
+            {"response": "adapter output"},
+            {"response": "adapter text output"},
+        ]
 
         with patch.dict(
             os.environ,

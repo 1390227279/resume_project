@@ -52,6 +52,20 @@ def load_yaml_config(file_name):
 
 system_config = load_yaml_config("system_config.yaml")
 
+
+def configured_positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+QWEN_MAX_INPUT_TOKENS = configured_positive_int(
+    "RESUME_QWEN_MAX_INPUT_TOKENS",
+    6144,
+)
+
 class ModelEngine:
     tokenizer = None
     model = None
@@ -129,6 +143,30 @@ def build_evaluation_prompts(req: EvaluateRequest) -> tuple[str, str]:
     )
     return FALLBACK_SYSTEM_PROMPT, user_prompt
 
+
+def prepare_model_inputs(
+    tokenizer,
+    text: str,
+    device: str,
+    max_input_tokens: int = QWEN_MAX_INPUT_TOKENS,
+):
+    model_inputs = tokenizer([text], return_tensors="pt")
+    original_tokens = int(model_inputs.input_ids.shape[-1])
+    if original_tokens > max_input_tokens:
+        head_tokens = max_input_tokens * 3 // 4
+        tail_tokens = max_input_tokens - head_tokens
+        for key in ("input_ids", "attention_mask"):
+            value = model_inputs[key]
+            model_inputs[key] = torch.cat(
+                (value[:, :head_tokens], value[:, -tail_tokens:]),
+                dim=1,
+            )
+        logger.warning(
+            "[Decision Agent] 输入已按安全预算截断: "
+            f"original_tokens={original_tokens}, kept_tokens={max_input_tokens}"
+        )
+    return model_inputs.to(device)
+
 @app.post("/v1/evaluate")
 async def evaluate_candidate(req: EvaluateRequest):
     system_prompt, user_prompt = build_evaluation_prompts(req)
@@ -139,17 +177,22 @@ async def evaluate_candidate(req: EvaluateRequest):
     ]
     
     text = ModelEngine.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    model_inputs = ModelEngine.tokenizer([text], return_tensors="pt").to(ModelEngine.device)
+    model_inputs = prepare_model_inputs(
+        ModelEngine.tokenizer,
+        text,
+        ModelEngine.device,
+    )
     
     try:
         # 放宽限制，让模型有充足空间写完两块数据
-        generated_ids = ModelEngine.model.generate(
-            model_inputs.input_ids,
-            attention_mask=model_inputs.attention_mask,
-            max_new_tokens=1536,
-            do_sample=False,
-            pad_token_id=ModelEngine.tokenizer.eos_token_id,
-        )
+        with torch.inference_mode():
+            generated_ids = ModelEngine.model.generate(
+                model_inputs.input_ids,
+                attention_mask=model_inputs.attention_mask,
+                max_new_tokens=1536,
+                do_sample=False,
+                pad_token_id=ModelEngine.tokenizer.eos_token_id,
+            )
         
         generated_ids = [
             output_ids[len(input_ids):] for input_ids, output_ids in zip(model_inputs.input_ids, generated_ids)

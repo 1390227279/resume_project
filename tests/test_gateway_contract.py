@@ -275,19 +275,23 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             ["RESUME_TEST.pdf"],
         )
         gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = ["RESUME_TEST.pdf"]
+        gateway.RESUME_SOURCE_FILENAMES["RESUME_TEST.pdf"] = "candidate.pdf"
         saved_upload = SimpleNamespace(
             path="internal/path.pdf",
             internal_filename="RESUME_TEST.pdf",
             source_filename="candidate.pdf",
         )
 
-        await gateway.process_upload_batch(batch_id, [saved_upload])
+        with patch.object(gateway, "save_source_filename_map") as save_mapping:
+            await gateway.process_upload_batch(batch_id, [saved_upload])
         batch = gateway.ACTIVE_BATCHES[batch_id]
 
         self.assertEqual(batch["status"], "succeeded")
         self.assertEqual(batch["processed"], 1)
         self.assertEqual(batch["succeeded"], 1)
         self.assertEqual(batch["failed"], 0)
+        save_mapping.assert_called_once()
 
         response = await gateway.get_batch_status(
             batch_id,

@@ -25,6 +25,8 @@ RADAR_DIMENSION_FIELDS = {
     "leadership",
     "stability",
 }
+MAX_FALLBACK_TEXT_CHARS = 24000
+TRUNCATION_MARKER = "\n\n[中间过长内容已截断]\n\n"
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,26 @@ def validate_ai_evaluation_output(value: Any) -> dict[str, Any]:
     return AIEvaluationSchema.model_validate(value).model_dump()
 
 
+def bound_fallback_text(
+    text: str,
+    max_chars: int = MAX_FALLBACK_TEXT_CHARS,
+) -> str:
+    clean_text = text.strip()
+    if max_chars <= 0 or len(clean_text) <= max_chars:
+        return clean_text
+
+    content_budget = max_chars - len(TRUNCATION_MARKER)
+    if content_budget <= 1:
+        return clean_text[:max_chars]
+    head_length = max(1, content_budget * 3 // 4)
+    tail_length = content_budget - head_length
+    return (
+        clean_text[:head_length]
+        + TRUNCATION_MARKER
+        + clean_text[-tail_length:]
+    )
+
+
 def merge_parsed_resumes(resumes: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """稳定合并多页或多条带的合法 ParsedResume 片段。"""
     merged = ParsedResumeSchema().model_dump()
@@ -158,5 +180,5 @@ def combine_s2_results(
 
     return S2ExtractionResult(
         parse_source=QWEN_FALLBACK_SOURCE,
-        raw_text="\n\n".join(fallback_parts),
+        raw_text=bound_fallback_text("\n\n".join(fallback_parts)),
     )

@@ -13,6 +13,7 @@ class EnvironmentContractTests(unittest.TestCase):
         self.assertIn("RESUME_MAX_FILES_PER_BATCH=20", example)
         self.assertIn("TASK_TIMEOUT_SECONDS=0", example)
         self.assertIn("RESUME_OCR_MODEL=deepseek-ocr", example)
+        self.assertIn("RESUME_QWEN_MAX_INPUT_TOKENS=6144", example)
         self.assertNotIn("\nRESUME_OCR_ADAPTER_MANIFEST=", example)
 
     def test_start_script_loads_project_env_before_starting_services(self):

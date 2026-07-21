@@ -53,3 +53,5 @@ Thumbs.db
 !DEVELOPMENT.md
 !reports/
 !reports/*.md
+
+/run/

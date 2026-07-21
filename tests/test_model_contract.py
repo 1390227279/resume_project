@@ -3,7 +3,9 @@ import unittest
 
 from src.api.model_contract import (
     DIRECT_JSON_SOURCE,
+    MAX_FALLBACK_TEXT_CHARS,
     QWEN_FALLBACK_SOURCE,
+    TRUNCATION_MARKER,
     combine_s2_results,
     normalize_s2_output,
     validate_ai_evaluation_output,
@@ -92,6 +94,16 @@ class ModelContractTestCase(unittest.TestCase):
         self.assertIsNone(result.parsed_resume)
         self.assertIn("候选人", result.raw_text)
         self.assertIn("第二页 OCR 文本", result.raw_text)
+
+    def test_fallback_text_has_a_hard_length_limit_and_keeps_both_ends(self):
+        long_text = "HEAD" + ("x" * (MAX_FALLBACK_TEXT_CHARS + 1000)) + "TAIL"
+
+        result = combine_s2_results([normalize_s2_output(long_text)])
+
+        self.assertEqual(len(result.raw_text), MAX_FALLBACK_TEXT_CHARS)
+        self.assertTrue(result.raw_text.startswith("HEAD"))
+        self.assertTrue(result.raw_text.endswith("TAIL"))
+        self.assertIn(TRUNCATION_MARKER.strip(), result.raw_text)
 
     def test_candidate_exposes_source_and_parse_path(self):
         candidate = CandidateData(

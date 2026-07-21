@@ -10,12 +10,15 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from src.api.model_contract import normalize_s2_output
 from src.utils.logger import setup_logger
 from src.stage2_vision.runtime_config import configured_ocr_model
 
 logger = setup_logger(name="S2_Inference", filename="s2_inference.log")
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
+DIRECT_JSON_NUM_PREDICT = 1536
+OCR_TEXT_NUM_PREDICT = 2048
 OCR_TEXT_PROMPT = "Extract the text in the image."
 DIRECT_JSON_PROMPT = """Extract the resume into JSON.
 Return only one JSON object with exactly these top-level fields:
@@ -76,22 +79,26 @@ async def extract_single_page_b64(img_b64: str) -> str:
                 client,
                 img_b64,
                 DIRECT_JSON_PROMPT,
-                num_predict=4096,
+                num_predict=DIRECT_JSON_NUM_PREDICT,
                 model_name=model_name,
             )
             logger.info(
                 "[OCR 直接 JSON 输出] "
                 f"text_length={len(direct_output)}"
             )
-            if direct_output:
+            direct_extraction = normalize_s2_output(direct_output)
+            if direct_extraction.parsed_resume is not None:
                 return direct_output
 
-            logger.warning("[OCR 提示词回退] direct_json_empty=True")
+            logger.warning(
+                "[OCR 提示词回退] "
+                f"direct_json_valid=False, text_length={len(direct_output)}"
+            )
             text_output = await _generate_ocr(
                 client,
                 img_b64,
                 OCR_TEXT_PROMPT,
-                num_predict=4096,
+                num_predict=OCR_TEXT_NUM_PREDICT,
                 model_name=model_name,
             )
             logger.info(

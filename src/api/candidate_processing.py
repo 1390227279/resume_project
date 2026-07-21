@@ -3,6 +3,9 @@ from typing import Any, Mapping, Sequence
 from src.api.model_contract import QWEN_FALLBACK_SOURCE, S2ExtractionResult
 
 
+MIN_NATIVE_PDF_TEXT_CHARS = 200
+
+
 SAFE_MODEL_MESSAGES = {
     "MODEL_TIMEOUT": "模型服务请求超时",
     "MODEL_SERVICE_UNAVAILABLE": "模型服务不可用",
@@ -34,6 +37,21 @@ def pdf_strip_fallback(
     return S2ExtractionResult(
         parse_source=QWEN_FALLBACK_SOURCE,
         raw_text="\n".join(fallback_lines),
+    )
+
+
+def prefer_native_pdf_text(
+    extraction: S2ExtractionResult,
+    native_pdf_text: str,
+    min_chars: int = MIN_NATIVE_PDF_TEXT_CHARS,
+) -> S2ExtractionResult:
+    """数字 PDF 在 OCR 未得到合法 JSON 时优先使用可靠的文本层。"""
+    native_text = native_pdf_text.strip()
+    if extraction.parsed_resume is not None or len(native_text) < min_chars:
+        return extraction
+    return S2ExtractionResult(
+        parse_source=QWEN_FALLBACK_SOURCE,
+        raw_text=native_text,
     )
 
 

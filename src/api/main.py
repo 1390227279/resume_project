@@ -30,6 +30,7 @@ from src.api.candidate_processing import (
     build_candidate_failure,
     candidate_summary,
     pdf_strip_fallback,
+    prefer_native_pdf_text,
     scaled_progress,
 )
 from src.api.model_contract import (
@@ -39,6 +40,10 @@ from src.api.model_contract import (
 )
 from src.api.schemas import TaskSubmitRequest, CandidateData
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
+from src.api.source_filename_store import (
+    load_source_filename_map,
+    save_source_filename_map,
+)
 from src.api.system_status import collect_service_status
 from src.api.task_events import (
     build_heartbeat_event,
@@ -66,6 +71,7 @@ S1_ENGINE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
 FAISS_INDEX_PATH = os.path.join(VECTOR_DB_DIR, "faiss_index.bin")
+SOURCE_FILENAME_MAP_PATH = os.path.join(VECTOR_DB_DIR, "source_filenames.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
@@ -85,9 +91,11 @@ async def lifespan(app: FastAPI):
     S1Engine.vectorizer = ResumeVectorizer()
     S1Engine.faiss_engine = FAISSEngine(dimension=512, use_gpu=True)
 
+    index_loaded = False
     try:
         if hasattr(S1Engine.faiss_engine, 'load_index') and os.path.exists(FAISS_INDEX_PATH):
             S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
+            index_loaded = True
             logger.info("✅ [主网关] 已成功从本地磁盘恢复历史 FAISS 向量库！")
         else:
             logger.info("ℹ️  [主网关] 底层暂未实现持久化或无历史库，使用纯内存模式。")
@@ -96,6 +104,21 @@ async def lifespan(app: FastAPI):
             f"❌ [主网关] 恢复 FAISS 索引失败: "
             f"error_type={type(e).__name__}"
         )
+
+    if index_loaded:
+        try:
+            RESUME_SOURCE_FILENAMES.clear()
+            RESUME_SOURCE_FILENAMES.update(
+                load_source_filename_map(
+                    SOURCE_FILENAME_MAP_PATH,
+                    S1Engine.faiss_engine.doc_ids,
+                )
+            )
+        except Exception as error:
+            logger.error(
+                "[主网关] 恢复源文件名映射失败: "
+                f"error_type={type(error).__name__}"
+            )
 
     logger.info("✅ [主网关] 引擎就绪！")
     yield
@@ -194,6 +217,8 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
     if not os.path.exists(pdf_path):
         raise FileNotFoundError("召回的简历文件不存在")
 
+    native_pdf_text = S1Engine.extractor.extract_text(pdf_path)
+
     img_uuid = uuid.uuid4().hex[:8]
     resume_parts = []
     with fitz.open(pdf_path) as doc:
@@ -271,6 +296,17 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                 resume_parts.append(extraction)
 
     combined = combine_s2_results(resume_parts)
+    ocr_text_length = len(combined.raw_text)
+    combined = prefer_native_pdf_text(combined, native_pdf_text)
+    if combined.raw_text == native_pdf_text.strip() and ocr_text_length != len(
+        combined.raw_text
+    ):
+        logger.info(
+            "[PDF 文本层兜底] "
+            f"native_text_length={len(combined.raw_text)}, "
+            f"ocr_text_length={ocr_text_length}"
+        )
+
     return {
         "resume_id": filename,
         "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
@@ -784,6 +820,11 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
             if vectors_np is None:
                 raise RuntimeError("向量化未返回结果")
             S1Engine.faiss_engine.build_index(vectors_np, expanded_doc_ids)
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                S1Engine.faiss_engine.doc_ids,
+            )
             if hasattr(S1Engine.faiss_engine, "save_index"):
                 S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
             batch["processed"] += len(texts)
