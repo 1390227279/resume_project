@@ -167,6 +167,71 @@ def prepare_model_inputs(
         )
     return model_inputs.to(device)
 
+
+def parse_model_response(response: str, req: EvaluateRequest) -> dict:
+    model_data = extract_first_json_object(response)
+    if model_data is None:
+        raise ValueError("json_not_found")
+    if req.parsed_resume is not None:
+        evaluation_data = model_data.get("ai_evaluation", model_data)
+        return {
+            "ai_evaluation": validate_ai_evaluation_output(evaluation_data)
+        }
+    return normalize_qwen_fallback_output(model_data)
+
+
+def generate_model_response(messages: list[dict[str, str]]) -> str:
+    text = ModelEngine.tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    model_inputs = prepare_model_inputs(
+        ModelEngine.tokenizer,
+        text,
+        ModelEngine.device,
+    )
+    with torch.inference_mode():
+        generated = ModelEngine.model.generate(
+            model_inputs.input_ids,
+            attention_mask=model_inputs.attention_mask,
+            max_new_tokens=1536,
+            do_sample=False,
+            pad_token_id=ModelEngine.tokenizer.eos_token_id,
+        )
+    generated = [
+        output_ids[len(input_ids):]
+        for input_ids, output_ids in zip(model_inputs.input_ids, generated)
+    ]
+    return ModelEngine.tokenizer.batch_decode(
+        generated,
+        skip_special_tokens=True,
+    )[0]
+
+
+def build_repair_messages(
+    messages: list[dict[str, str]],
+    invalid_response: str,
+) -> list[dict[str, str]]:
+    return [
+        *messages,
+        {"role": "assistant", "content": invalid_response},
+        {
+            "role": "user",
+            "content": (
+                "上一版输出不符合指定 JSON 契约。请保留已提取的事实和评分，"
+                "补齐缺失字段并修复 JSON 语法。只输出一个合法 JSON 对象，"
+                "不要输出 Markdown 或解释。"
+            ),
+        },
+    ]
+
+
+def safe_contract_reason(error: Exception) -> str:
+    if type(error) is ValueError:
+        return str(error)
+    return type(error).__name__
+
 @app.post("/v1/evaluate")
 async def evaluate_candidate(req: EvaluateRequest):
     system_prompt, user_prompt = build_evaluation_prompts(req)
@@ -176,47 +241,28 @@ async def evaluate_candidate(req: EvaluateRequest):
         {"role": "user", "content": user_prompt}
     ]
     
-    text = ModelEngine.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    model_inputs = prepare_model_inputs(
-        ModelEngine.tokenizer,
-        text,
-        ModelEngine.device,
-    )
-    
     try:
-        # 放宽限制，让模型有充足空间写完两块数据
-        with torch.inference_mode():
-            generated_ids = ModelEngine.model.generate(
-                model_inputs.input_ids,
-                attention_mask=model_inputs.attention_mask,
-                max_new_tokens=1536,
-                do_sample=False,
-                pad_token_id=ModelEngine.tokenizer.eos_token_id,
+        response = generate_model_response(messages)
+        try:
+            final_data = parse_model_response(response, req)
+        except ValueError as first_error:
+            logger.warning(
+                "[Decision Agent] 首次 JSON 契约校验失败，执行一次修复重试: "
+                f"reason={safe_contract_reason(first_error)}"
             )
-        
-        generated_ids = [
-            output_ids[len(input_ids):] for input_ids, output_ids in zip(model_inputs.input_ids, generated_ids)
-        ]
-        response = ModelEngine.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
-        
-        # 从模型输出中提取 JSON —— 用括号深度计数法匹配最外层 {}，稳健处理嵌套
-        model_data = extract_first_json_object(response)
-        if model_data is None:
-            raise ValueError("无法从模型输出中定位 JSON")
-        if req.parsed_resume is not None:
-            evaluation_data = model_data.get("ai_evaluation", model_data)
-            final_data = {
-                "ai_evaluation": validate_ai_evaluation_output(evaluation_data)
-            }
-        else:
-            final_data = normalize_qwen_fallback_output(model_data)
+            torch.cuda.empty_cache()
+            response = generate_model_response(
+                build_repair_messages(messages, response)
+            )
+            final_data = parse_model_response(response, req)
         return {"code": 200, "data": final_data}
         
     except Exception as e:
         response_length = len(response) if "response" in locals() else 0
         logger.error(
             f"❌ 联合抽取失败: error_type={type(e).__name__}, "
-            f"response_length={response_length}"
+            f"response_length={response_length}, "
+            f"reason={safe_contract_reason(e)}"
         )
         return {"code": 500, "msg": "模型联合提取失败"}
 

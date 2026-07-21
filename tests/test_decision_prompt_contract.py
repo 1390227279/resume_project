@@ -6,7 +6,9 @@ from src.stage3_decision.decision_agent import (
     EvaluateRequest,
     FALLBACK_SYSTEM_PROMPT,
     STRUCTURED_SYSTEM_PROMPT,
+    build_repair_messages,
     build_evaluation_prompts,
+    parse_model_response,
     prepare_model_inputs,
 )
 
@@ -76,6 +78,41 @@ class DecisionPromptContractTestCase(unittest.TestCase):
         self.assertEqual(result.input_ids.shape[-1], 8)
         self.assertEqual(result.input_ids.tolist(), [[0, 1, 2, 3, 4, 5, 18, 19]])
         self.assertEqual(result.attention_mask.shape[-1], 8)
+
+    def test_partial_legacy_json_is_normalized(self):
+        request = EvaluateRequest(
+            jd_text="Python backend",
+            resume_text="Synthetic candidate",
+        )
+        response = """```json
+        {
+          "parsed_resume": {
+            "basics": {"name": "Synthetic Candidate"},
+            "work": [{"company": "Example Company"}]
+          },
+          "ai_evaluation": {
+            "overall_score": 80,
+            "radar_dimensions": {"technical": 85}
+          }
+        }
+        ```"""
+
+        result = parse_model_response(response, request)
+
+        self.assertEqual(
+            result["parsed_resume"]["work"][0]["name"],
+            "Example Company",
+        )
+        self.assertEqual(result["ai_evaluation"]["overall_score"], 80)
+
+    def test_repair_messages_append_one_bounded_retry_instruction(self):
+        messages = [{"role": "system", "content": "schema"}]
+
+        repaired = build_repair_messages(messages, "{invalid json")
+
+        self.assertEqual(repaired[-2]["role"], "assistant")
+        self.assertEqual(repaired[-2]["content"], "{invalid json")
+        self.assertIn("修复 JSON", repaired[-1]["content"])
 
 
 if __name__ == "__main__":
