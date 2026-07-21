@@ -118,6 +118,55 @@ def validate_ai_evaluation_output(value: Any) -> dict[str, Any]:
     return AIEvaluationSchema.model_validate(value).model_dump()
 
 
+def normalize_qwen_fallback_output(value: Any) -> dict[str, Any]:
+    """兼容旧版 Qwen 已生成的 JSON，同时保持网关输出契约稳定。"""
+    if not isinstance(value, dict):
+        raise ValueError("Qwen 输出不是 JSON 对象")
+
+    raw_resume = value.get("parsed_resume")
+    raw_evaluation = value.get("ai_evaluation")
+    if not isinstance(raw_resume, dict) or not isinstance(raw_evaluation, dict):
+        raise ValueError("Qwen 输出缺少 parsed_resume 或 ai_evaluation")
+    if not PARSED_RESUME_FIELDS.intersection(raw_resume):
+        raise ValueError("Qwen 输出不包含可识别的简历字段")
+    if not AI_EVALUATION_FIELDS.intersection(raw_evaluation):
+        raise ValueError("Qwen 输出不包含可识别的评价字段")
+
+    normalized_resume = dict(raw_resume)
+    normalized_work = []
+    raw_work = normalized_resume.get("work")
+    if isinstance(raw_work, list):
+        for item in raw_work:
+            if not isinstance(item, dict):
+                continue
+            normalized_item = dict(item)
+            if not normalized_item.get("name") and normalized_item.get("company"):
+                normalized_item["name"] = normalized_item["company"]
+            normalized_work.append(normalized_item)
+    normalized_resume["work"] = normalized_work
+
+    normalized_evaluation = dict(raw_evaluation)
+    for field in ("pros", "cons"):
+        field_value = normalized_evaluation.get(field)
+        if isinstance(field_value, str):
+            normalized_evaluation[field] = [field_value] if field_value.strip() else []
+    if normalized_evaluation.get("advice") is None:
+        normalized_evaluation["advice"] = ""
+
+    try:
+        parsed_resume = ParsedResumeSchema.model_validate(normalized_resume).model_dump()
+        ai_evaluation = AIEvaluationSchema.model_validate(
+            normalized_evaluation
+        ).model_dump()
+    except ValidationError as exc:
+        raise ValueError("Qwen 输出字段类型不兼容") from exc
+
+    return {
+        "parsed_resume": parsed_resume,
+        "ai_evaluation": ai_evaluation,
+    }
+
+
 def bound_fallback_text(
     text: str,
     max_chars: int = MAX_FALLBACK_TEXT_CHARS,

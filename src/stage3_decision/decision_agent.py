@@ -8,8 +8,8 @@ from fastapi import FastAPI
 from pydantic import BaseModel, model_validator
 from src.api.model_contract import (
     extract_first_json_object,
+    normalize_qwen_fallback_output,
     validate_ai_evaluation_output,
-    validate_parsed_resume_output,
 )
 from src.api.schemas import ParsedResumeSchema
 from src.utils.logger import setup_logger
@@ -209,14 +209,7 @@ async def evaluate_candidate(req: EvaluateRequest):
                 "ai_evaluation": validate_ai_evaluation_output(evaluation_data)
             }
         else:
-            final_data = {
-                "parsed_resume": validate_parsed_resume_output(
-                    model_data.get("parsed_resume")
-                ),
-                "ai_evaluation": validate_ai_evaluation_output(
-                    model_data.get("ai_evaluation")
-                ),
-            }
+            final_data = normalize_qwen_fallback_output(model_data)
         return {"code": 200, "data": final_data}
         
     except Exception as e:

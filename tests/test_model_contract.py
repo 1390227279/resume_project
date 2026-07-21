@@ -7,6 +7,7 @@ from src.api.model_contract import (
     QWEN_FALLBACK_SOURCE,
     TRUNCATION_MARKER,
     combine_s2_results,
+    normalize_qwen_fallback_output,
     normalize_s2_output,
     validate_ai_evaluation_output,
 )
@@ -149,6 +150,40 @@ class ModelContractTestCase(unittest.TestCase):
 
         self.assertEqual(result["overall_score"], 80)
         self.assertEqual(len(result["radar_dimensions"]), 6)
+
+    def test_qwen_fallback_accepts_legacy_partial_json(self):
+        result = normalize_qwen_fallback_output(
+            {
+                "parsed_resume": {
+                    "basics": {"name": "Synthetic Candidate"},
+                    "work": [
+                        {
+                            "company": "Example Company",
+                            "position": "Engineer",
+                        }
+                    ],
+                    "skills": [{"name": "Python", "keywords": ["FastAPI"]}],
+                },
+                "ai_evaluation": {
+                    "overall_score": 80,
+                    "radar_dimensions": {"technical": 85},
+                    "pros": "Python experience",
+                },
+            }
+        )
+
+        self.assertEqual(
+            result["parsed_resume"]["work"][0]["name"],
+            "Example Company",
+        )
+        self.assertEqual(result["parsed_resume"]["education"], [])
+        self.assertEqual(result["ai_evaluation"]["pros"], ["Python experience"])
+        self.assertEqual(result["ai_evaluation"]["radar_dimensions"]["experience"], 0)
+        self.assertEqual(result["ai_evaluation"]["cons"], [])
+
+    def test_qwen_fallback_rejects_missing_top_level_payloads(self):
+        with self.assertRaises(ValueError):
+            normalize_qwen_fallback_output({"parsed_resume": {"basics": {}}})
 
 
 if __name__ == "__main__":
