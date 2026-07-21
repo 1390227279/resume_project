@@ -185,6 +185,37 @@ class ModelContractTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_qwen_fallback_output({"parsed_resume": {"basics": {}}})
 
+    def test_qwen_fallback_normalizes_unstable_model_field_types(self):
+        result = normalize_qwen_fallback_output(
+            {
+                "parsed_resume": {
+                    "basics": {"name": ["Synthetic", "Candidate"], "phone": 123},
+                    "education": {"school": "Example University", "degree": "BSc"},
+                    "work": {"company": "Example Company", "summary": ["API", "ML"]},
+                    "skills": ["Python", {"name": "Backend", "keywords": "FastAPI"}],
+                },
+                "ai_evaluation": {
+                    "overall_score": "85/100",
+                    "radar_dimensions": {
+                        "technical": "90分",
+                        "experience": 101,
+                    },
+                    "pros": {"first": "Strong Python"},
+                    "cons": None,
+                    "advice": ["Ask about APIs", "Ask about deployment"],
+                },
+            }
+        )
+
+        self.assertEqual(result["parsed_resume"]["basics"]["phone"], "123")
+        self.assertEqual(result["parsed_resume"]["education"][0]["institution"], "Example University")
+        self.assertEqual(result["parsed_resume"]["skills"][0]["name"], "Python")
+        self.assertEqual(result["parsed_resume"]["skills"][1]["keywords"], ["FastAPI"])
+        self.assertEqual(result["ai_evaluation"]["overall_score"], 85)
+        self.assertEqual(result["ai_evaluation"]["radar_dimensions"]["technical"], 90)
+        self.assertEqual(result["ai_evaluation"]["radar_dimensions"]["experience"], 100)
+        self.assertEqual(result["ai_evaluation"]["cons"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -132,26 +133,8 @@ def normalize_qwen_fallback_output(value: Any) -> dict[str, Any]:
     if not AI_EVALUATION_FIELDS.intersection(raw_evaluation):
         raise ValueError("Qwen 输出不包含可识别的评价字段")
 
-    normalized_resume = dict(raw_resume)
-    normalized_work = []
-    raw_work = normalized_resume.get("work")
-    if isinstance(raw_work, list):
-        for item in raw_work:
-            if not isinstance(item, dict):
-                continue
-            normalized_item = dict(item)
-            if not normalized_item.get("name") and normalized_item.get("company"):
-                normalized_item["name"] = normalized_item["company"]
-            normalized_work.append(normalized_item)
-    normalized_resume["work"] = normalized_work
-
-    normalized_evaluation = dict(raw_evaluation)
-    for field in ("pros", "cons"):
-        field_value = normalized_evaluation.get(field)
-        if isinstance(field_value, str):
-            normalized_evaluation[field] = [field_value] if field_value.strip() else []
-    if normalized_evaluation.get("advice") is None:
-        normalized_evaluation["advice"] = ""
+    normalized_resume = _normalize_qwen_resume(raw_resume)
+    normalized_evaluation = _normalize_qwen_evaluation(raw_evaluation)
 
     try:
         parsed_resume = ParsedResumeSchema.model_validate(normalized_resume).model_dump()
@@ -164,6 +147,125 @@ def normalize_qwen_fallback_output(value: Any) -> dict[str, Any]:
     return {
         "parsed_resume": parsed_resume,
         "ai_evaluation": ai_evaluation,
+    }
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (int, float, bool)):
+        return str(value)
+    if isinstance(value, list):
+        return "；".join(part for part in (_as_text(item) for item in value) if part)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _as_dict_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _as_text_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    values = value if isinstance(value, list) else [value]
+    return [text for text in (_as_text(item) for item in values) if text]
+
+
+def _as_score(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        match = re.search(r"-?\d+(?:\.\d+)?", value)
+        if match is None:
+            return 0
+        number = float(match.group())
+    else:
+        return 0
+    return max(0, min(100, round(number)))
+
+
+def _normalize_qwen_resume(value: dict[str, Any]) -> dict[str, Any]:
+    basics_value = value.get("basics")
+    basics = basics_value if isinstance(basics_value, dict) else {}
+    normalized_basics = {
+        "name": _as_text(basics.get("name")),
+        "label": _as_text(basics.get("label", basics.get("title"))),
+        "email": _as_text(basics.get("email")),
+        "phone": _as_text(basics.get("phone")),
+    }
+
+    education = []
+    for item in _as_dict_list(value.get("education")):
+        education.append(
+            {
+                "institution": _as_text(item.get("institution", item.get("school"))),
+                "area": _as_text(item.get("area", item.get("major"))),
+                "studyType": _as_text(item.get("studyType", item.get("degree"))),
+                "startDate": _as_text(item.get("startDate")),
+                "endDate": _as_text(item.get("endDate")),
+            }
+        )
+
+    work = []
+    for item in _as_dict_list(value.get("work")):
+        work.append(
+            {
+                "name": _as_text(
+                    item.get("name", item.get("company", item.get("company_name")))
+                ),
+                "position": _as_text(item.get("position", item.get("title"))),
+                "startDate": _as_text(item.get("startDate")),
+                "endDate": _as_text(item.get("endDate")),
+                "summary": _as_text(item.get("summary")),
+            }
+        )
+
+    skills = []
+    raw_skills = value.get("skills")
+    skill_values = raw_skills if isinstance(raw_skills, list) else [raw_skills]
+    for item in skill_values:
+        if isinstance(item, dict):
+            skills.append(
+                {
+                    "name": _as_text(item.get("name")),
+                    "keywords": _as_text_list(item.get("keywords")),
+                }
+            )
+        else:
+            skill_name = _as_text(item)
+            if skill_name:
+                skills.append({"name": skill_name, "keywords": []})
+
+    return {
+        "basics": normalized_basics,
+        "education": education,
+        "work": work,
+        "skills": skills,
+    }
+
+
+def _normalize_qwen_evaluation(value: dict[str, Any]) -> dict[str, Any]:
+    radar_value = value.get("radar_dimensions")
+    radar = radar_value if isinstance(radar_value, dict) else {}
+    return {
+        "overall_score": _as_score(value.get("overall_score", value.get("score"))),
+        "radar_dimensions": {
+            field: _as_score(radar.get(field))
+            for field in RADAR_DIMENSION_FIELDS
+        },
+        "pros": _as_text_list(value.get("pros")),
+        "cons": _as_text_list(value.get("cons")),
+        "advice": _as_text(value.get("advice")),
     }
 
 
