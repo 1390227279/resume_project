@@ -14,12 +14,12 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
 
-PYTHON_BIN="${RESUME_PYTHON:-/root/miniconda3/envs/resume_ai/bin/python}"
+PYTHON_BIN="${RESUME_PYTHON:-/root/miniconda3/envs/resume_backend/bin/python}"
 if [[ ! -x "$PYTHON_BIN" ]]; then
     PYTHON_BIN="$(command -v python || true)"
 fi
 if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
-    echo "[ERROR] 找不到可用的 Python；请先恢复 resume_ai 环境。" >&2
+    echo "[ERROR] 找不到可用的 Python；请先恢复 resume_backend 环境。" >&2
     exit 1
 fi
 

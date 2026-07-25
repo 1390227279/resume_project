@@ -117,8 +117,8 @@ git clone <仓库地址> resume_project
 cd resume_project
 
 # 2. 创建并激活 Conda 环境
-conda create -n resume_ai python=3.10 -y
-conda activate resume_ai
+conda create -n resume_backend python=3.10 -y
+conda activate resume_backend
 
 # 3. 安装 Python 依赖
 pip install -r requirements.txt
@@ -155,7 +155,7 @@ python scripts/check_gpu.py
 
 ```bash
 # 1. 激活环境
-conda activate resume_ai
+conda activate resume_backend
 
 # 2. 开发模式启动（前台运行 + 热重载）
 bash scripts/start_all.sh --dev

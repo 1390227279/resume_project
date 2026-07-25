@@ -70,8 +70,8 @@ HR 提交 JD
 
 ```bash
 # 1. 创建虚拟环境
-conda create -n resume_ai python=3.10 -y
-conda activate resume_ai
+conda create -n resume_backend python=3.10 -y
+conda activate resume_backend
 
 # 2. 安装依赖
 pip install -r requirements.txt
@@ -91,7 +91,7 @@ docker exec ollama_s2 ollama pull deepseek-ocr
 ```bash
 # 服务器正式目录
 cd /root/resume
-conda activate resume_ai
+conda activate resume_backend
 
 # 首次部署时创建本地配置；.env 不会提交到 Git
 test -f .env || install -m 600 .env.example .env
