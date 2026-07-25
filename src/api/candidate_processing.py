@@ -4,6 +4,9 @@ from src.api.model_contract import QWEN_FALLBACK_SOURCE, S2ExtractionResult
 
 
 MIN_NATIVE_PDF_TEXT_CHARS = 200
+MIN_USABLE_OCR_TEXT_CHARS = 20
+MAX_OCR_TO_NATIVE_LENGTH_RATIO = 3
+MAX_PLAUSIBLE_OCR_TEXT_CHARS = 12000
 
 
 SAFE_MODEL_MESSAGES = {
@@ -45,14 +48,49 @@ def prefer_native_pdf_text(
     native_pdf_text: str,
     min_chars: int = MIN_NATIVE_PDF_TEXT_CHARS,
 ) -> S2ExtractionResult:
-    """数字 PDF 在 OCR 未得到合法 JSON 时优先使用可靠的文本层。"""
+    """OCR 失败、过短或异常膨胀时才使用可靠的 PDF 文字层兜底。"""
     native_text = native_pdf_text.strip()
     if extraction.parsed_resume is not None or len(native_text) < min_chars:
+        return extraction
+    ocr_text = extraction.raw_text.strip()
+    ocr_is_unusable = len(ocr_text) < MIN_USABLE_OCR_TEXT_CHARS
+    ocr_is_abnormally_long = len(ocr_text) > max(
+        MAX_PLAUSIBLE_OCR_TEXT_CHARS,
+        len(native_text) * MAX_OCR_TO_NATIVE_LENGTH_RATIO,
+    )
+    if not ocr_is_unusable and not ocr_is_abnormally_long:
         return extraction
     return S2ExtractionResult(
         parse_source=QWEN_FALLBACK_SOURCE,
         raw_text=native_text,
     )
+
+
+def ocr_page_regions(
+    image_height: int,
+    mode: str = "full",
+) -> list[tuple[int, int]]:
+    """返回 OCR 图像区域；full 用于整页实验，thirds 保留为对照组。"""
+    if image_height <= 0:
+        raise ValueError("页面图像高度必须大于 0")
+    if mode == "full":
+        return [(0, image_height)]
+    if mode != "thirds":
+        raise ValueError("不支持的 OCR 页面模式")
+
+    overlap = int(image_height * 0.05)
+    regions = [
+        (0, int(image_height * 0.35) + overlap),
+        (
+            int(image_height * 0.35) - overlap,
+            int(image_height * 0.70) + overlap,
+        ),
+        (int(image_height * 0.70) - overlap, image_height),
+    ]
+    return [
+        (max(0, y0), min(image_height, y1))
+        for y0, y1 in regions
+    ]
 
 
 def scaled_progress(

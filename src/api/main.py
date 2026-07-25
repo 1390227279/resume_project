@@ -29,6 +29,7 @@ from src.api.candidate_processing import (
     aggregate_candidate_error,
     build_candidate_failure,
     candidate_summary,
+    ocr_page_regions,
     pdf_strip_fallback,
     prefer_native_pdf_text,
     scaled_progress,
@@ -43,6 +44,10 @@ from src.api.services.ocr_client import AIModelClient, AIModelServiceError
 from src.api.source_filename_store import (
     load_source_filename_map,
     save_source_filename_map,
+)
+from src.api.ocr_bypass_store import (
+    load_ocr_bypass_ids,
+    save_ocr_bypass_ids,
 )
 from src.api.system_status import collect_service_status
 from src.api.task_events import (
@@ -67,17 +72,22 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
 RESUME_SOURCE_FILENAMES: Dict[str, str] = {}
+OCR_BYPASS_RESUME_IDS: set[str] = set()
 S1_ENGINE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
 FAISS_INDEX_PATH = os.path.join(VECTOR_DB_DIR, "faiss_index.bin")
 SOURCE_FILENAME_MAP_PATH = os.path.join(VECTOR_DB_DIR, "source_filenames.json")
+OCR_BYPASS_PATH = os.path.join(VECTOR_DB_DIR, "ocr_bypass.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
 TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=0)
 SSE_POLL_SECONDS = 0.5
 SSE_HEARTBEAT_SECONDS = 15.0
+OCR_PAGE_MODE = os.getenv("RESUME_OCR_PAGE_MODE", "full").strip().lower()
+if OCR_PAGE_MODE not in {"full", "thirds"}:
+    OCR_PAGE_MODE = "full"
 
 class S1Engine:
     extractor = None
@@ -105,22 +115,38 @@ async def lifespan(app: FastAPI):
             f"error_type={type(e).__name__}"
         )
 
-    if index_loaded:
-        try:
-            RESUME_SOURCE_FILENAMES.clear()
-            RESUME_SOURCE_FILENAMES.update(
-                load_source_filename_map(
-                    SOURCE_FILENAME_MAP_PATH,
-                    S1Engine.faiss_engine.doc_ids,
-                )
-            )
-        except Exception as error:
-            logger.error(
-                "[主网关] 恢复源文件名映射失败: "
-                f"error_type={type(error).__name__}"
-            )
+    try:
+        OCR_BYPASS_RESUME_IDS.clear()
+        OCR_BYPASS_RESUME_IDS.update(
+            load_ocr_bypass_ids(OCR_BYPASS_PATH, RAW_RESUME_DIR)
+        )
+    except Exception as error:
+        logger.error(
+            "[主网关] 恢复 OCR 旁路清单失败: "
+            f"error_type={type(error).__name__}"
+        )
 
-    logger.info("✅ [主网关] 引擎就绪！")
+    try:
+        allowed_resume_ids = set(
+            getattr(S1Engine.faiss_engine, "doc_ids", [])
+        ) | OCR_BYPASS_RESUME_IDS
+        RESUME_SOURCE_FILENAMES.clear()
+        RESUME_SOURCE_FILENAMES.update(
+            load_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                allowed_resume_ids,
+            )
+        )
+    except Exception as error:
+        logger.error(
+            "[主网关] 恢复源文件名映射失败: "
+            f"error_type={type(error).__name__}"
+        )
+
+    logger.info(
+        "✅ [主网关] 引擎就绪！"
+        f" OCR旁路简历数量={len(OCR_BYPASS_RESUME_IDS)}"
+    )
     yield
     logger.info("🛑 [主网关] 正在关闭...")
 
@@ -208,6 +234,7 @@ async def get_system_capabilities(request: Request):
             "target_count_min": 1,
             "target_count_max": 50,
             "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
+            "ocr_page_mode": OCR_PAGE_MODE,
         },
     )
 
@@ -231,30 +258,23 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
 
             page_dict = page.get_text("dict")
             scale_y = h / page.rect.height
-            overlap = int(h * 0.05)
-            strips = [
-                (0, int(h * 0.35) + overlap),
-                (int(h * 0.35) - overlap, int(h * 0.70) + overlap),
-                (int(h * 0.70) - overlap, h),
-            ]
+            regions = ocr_page_regions(h, OCR_PAGE_MODE)
 
-            for strip_index, (y0, y1) in enumerate(strips):
-                y0 = max(0, y0)
-                y1 = min(h, y1)
-                crop = img.crop((0, y0, w, y1))
-                strip_name = (
-                    f"{img_uuid}_p{page_num}_s{strip_index}_{filename}.jpg"
+            for region_index, (y0, y1) in enumerate(regions):
+                page_image = img if y0 == 0 and y1 == h else img.crop((0, y0, w, y1))
+                image_name = (
+                    f"{img_uuid}_p{page_num}_r{region_index}_{filename}.jpg"
                 )
-                strip_path = os.path.join(tempfile.gettempdir(), strip_name)
-                crop.save(strip_path, "JPEG", quality=92)
+                image_path = os.path.join(tempfile.gettempdir(), image_name)
+                page_image.save(image_path, "JPEG", quality=92)
 
                 ocr_failed = False
                 try:
-                    extraction = await AIModelClient.call_vision_service(strip_path)
+                    extraction = await AIModelClient.call_vision_service(image_path)
                 except AIModelServiceError as error:
                     ocr_failed = True
                     logger.warning(
-                        f"[P{page_num}S{strip_index}] OCR 请求失败，"
+                        f"[P{page_num}R{region_index}] OCR 请求失败，"
                         f"使用 PDF 文本层兜底: error_type={error.error_type}"
                     )
                     extraction = S2ExtractionResult(
@@ -262,8 +282,8 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                         raw_text="",
                     )
                 finally:
-                    if os.path.exists(strip_path):
-                        os.remove(strip_path)
+                    if os.path.exists(image_path):
+                        os.remove(image_path)
 
                 if (
                     extraction.parsed_resume is None
@@ -273,7 +293,7 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                     )
                 ):
                     logger.info(
-                        f"[P{page_num}S{strip_index}] OCR 文本过短, "
+                        f"[P{page_num}R{region_index}] OCR 文本过短, "
                         "PyMuPDF 精准兜底"
                     )
                     y0_pdf = y0 / scale_y
@@ -285,11 +305,11 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                     )
                 elif extraction.parsed_resume is not None:
                     logger.info(
-                        f"[P{page_num}S{strip_index}] 直接 JSON 校验通过"
+                        f"[P{page_num}R{region_index}] 直接 JSON 校验通过"
                     )
                 else:
                     logger.info(
-                        f"[P{page_num}S{strip_index}] OCR 文本完成 "
+                        f"[P{page_num}R{region_index}] OCR 文本完成 "
                         f"(text_length={len(extraction.raw_text)})"
                     )
 
@@ -305,6 +325,12 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
             "[PDF 文本层兜底] "
             f"native_text_length={len(combined.raw_text)}, "
             f"ocr_text_length={ocr_text_length}"
+        )
+    if combined.parsed_resume is None and not combined.raw_text.strip():
+        raise AIModelServiceError(
+            "OCR 未能识别简历内容",
+            error_type="MODEL_INVALID_RESPONSE",
+            retryable=False,
         )
 
     return {
@@ -324,20 +350,41 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         # --- 漏斗 1: 极速召回 ---
         task.update({"stage": 1, "progress": 10, "msg": "FAISS 向量检索中..."})
         async with S1_ENGINE_LOCK:
-            jd_tensor = S1Engine.vectorizer.encode([jd_text])
-            jd_vector_np = jd_tensor.cpu().numpy() if hasattr(jd_tensor, 'cpu') else jd_tensor.numpy()
-            search_results = S1Engine.faiss_engine.search(jd_vector_np, top_k=target_count)
+            indexed_resume_ids = set(
+                getattr(S1Engine.faiss_engine, "doc_ids", [])
+            )
+            if indexed_resume_ids:
+                jd_tensor = S1Engine.vectorizer.encode([jd_text])
+                jd_vector_np = (
+                    jd_tensor.cpu().numpy()
+                    if hasattr(jd_tensor, "cpu")
+                    else jd_tensor.numpy()
+                )
+                search_results = S1Engine.faiss_engine.search(
+                    jd_vector_np,
+                    top_k=target_count,
+                )
+            else:
+                search_results = []
+            bypass_filenames = sorted(
+                resume_id
+                for resume_id in OCR_BYPASS_RESUME_IDS
+                if os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))
+            )
+
         recalled_filenames = [res["resume_id"] for res in search_results]
-        indexed_resume_ids = set(
-            getattr(S1Engine.faiss_engine, "doc_ids", [])
+        selected_filenames = list(
+            dict.fromkeys(recalled_filenames + bypass_filenames)
         )
+        initial_resume_ids = indexed_resume_ids | set(bypass_filenames)
         task["pool_stats"] = {
-            "initial_count": len(indexed_resume_ids),
-            "survived_count": len(recalled_filenames),
+            "initial_count": len(initial_resume_ids),
+            "survived_count": len(selected_filenames),
+            "ocr_bypass_count": len(bypass_filenames),
         }
         
-        if not recalled_filenames:
-            raise ValueError("FAISS 检索结果为空！请确认是否已入库简历。")
+        if not selected_filenames:
+            raise ValueError("候选简历池为空！请确认是否已入库简历。")
             
         task.update({"progress": 25})
         
@@ -345,7 +392,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         task.update({"stage": 2, "progress": 25, "msg": "DeepSeek-OCR 简历解析中..."})
         parsed_results = []
         candidate_failures = []
-        for idx, filename in enumerate(recalled_filenames):
+        for idx, filename in enumerate(selected_filenames):
             source_filename = RESUME_SOURCE_FILENAMES.get(filename, filename)
             try:
                 parsed_results.append(await extract_recalled_resume(filename))
@@ -369,7 +416,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                             25,
                             45,
                             idx + 1,
-                            len(recalled_filenames),
+                            len(selected_filenames),
                         )
                     }
                 )
@@ -379,7 +426,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             task.update(
                 {
                     "candidate_summary": candidate_summary(
-                        len(recalled_filenames),
+                        len(selected_filenames),
                         0,
                         candidate_failures,
                     ),
@@ -475,7 +522,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             task.update(
                 {
                     "candidate_summary": candidate_summary(
-                        len(recalled_filenames),
+                        len(selected_filenames),
                         0,
                         candidate_failures,
                     ),
@@ -491,7 +538,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         # --- 收尾 ---
         top_candidates.sort(key=lambda x: x["ai_evaluation"].get("overall_score", 0), reverse=True)
         summary = candidate_summary(
-            len(recalled_filenames),
+            len(selected_filenames),
             len(top_candidates),
             candidate_failures,
         )
@@ -786,6 +833,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
     texts = []
     doc_ids = []
     pending_filenames = []
+    bypass_uploads = []
 
     for saved_upload in saved_uploads:
         try:
@@ -802,13 +850,44 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
             doc_ids.append(saved_upload.internal_filename)
             pending_filenames.append(saved_upload.source_filename)
         else:
-            batch["processed"] += 1
-            batch["failed"] += 1
-            batch["errors"].append(
+            bypass_uploads.append(saved_upload)
+
+    if bypass_uploads:
+        new_bypass_ids = {
+            saved_upload.internal_filename
+            for saved_upload in bypass_uploads
+        }
+        OCR_BYPASS_RESUME_IDS.update(new_bypass_ids)
+        try:
+            save_ocr_bypass_ids(
+                OCR_BYPASS_PATH,
+                OCR_BYPASS_RESUME_IDS,
+            )
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+                | OCR_BYPASS_RESUME_IDS,
+            )
+            batch["processed"] += len(bypass_uploads)
+            batch["succeeded"] += len(bypass_uploads)
+            batch["bypassed"] = batch.get("bypassed", 0) + len(
+                bypass_uploads
+            )
+        except Exception as error:
+            OCR_BYPASS_RESUME_IDS.difference_update(new_bypass_ids)
+            logger.error(
+                f"❌ [OCR旁路登记失败] batch_id={batch_id}, "
+                f"error_type={type(error).__name__}"
+            )
+            batch["processed"] += len(bypass_uploads)
+            batch["failed"] += len(bypass_uploads)
+            batch["errors"].extend(
                 {
                     "filename": saved_upload.source_filename,
-                    "reason": "TEXT_EXTRACTION_FAILED",
+                    "reason": "OCR_BYPASS_PERSIST_FAILED",
                 }
+                for saved_upload in bypass_uploads
             )
 
     if texts:
@@ -823,7 +902,8 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
             save_source_filename_map(
                 SOURCE_FILENAME_MAP_PATH,
                 RESUME_SOURCE_FILENAMES,
-                S1Engine.faiss_engine.doc_ids,
+                set(S1Engine.faiss_engine.doc_ids)
+                | OCR_BYPASS_RESUME_IDS,
             )
             if hasattr(S1Engine.faiss_engine, "save_index"):
                 S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
@@ -877,6 +957,7 @@ async def get_batch_status(batch_id: str, request: Request):
             "processed": batch["processed"],
             "succeeded": batch["succeeded"],
             "failed": batch["failed"],
+            "bypassed": batch.get("bypassed", 0),
             "errors": batch["errors"],
         },
     )
@@ -932,6 +1013,7 @@ async def upload_database(
         "processed": 0,
         "succeeded": 0,
         "failed": 0,
+        "bypassed": 0,
         "errors": [],
     }
     background_tasks.add_task(process_upload_batch, batch_id, saved_uploads)

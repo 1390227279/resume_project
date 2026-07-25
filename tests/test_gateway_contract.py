@@ -130,6 +130,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.ACTIVE_TASKS.clear()
         gateway.ACTIVE_BATCHES.clear()
         gateway.RESUME_SOURCE_FILENAMES.clear()
+        gateway.OCR_BYPASS_RESUME_IDS.clear()
 
     def prepare_pipeline(self, resume_ids: list[str]):
         tensor = Mock()
@@ -300,6 +301,72 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         body = response_body(response)
         self.assertEqual(body["data"]["status"], "succeeded")
         self.assertEqual(body["data"]["total"], 1)
+
+    async def test_scanned_pdf_bypasses_stage_one_without_failing_upload(self):
+        batch_id = "BATCH_SCAN"
+        gateway.ACTIVE_BATCHES[batch_id] = {
+            "status": "queued",
+            "total": 1,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "bypassed": 0,
+            "errors": [],
+        }
+        gateway.S1Engine.extractor = Mock()
+        gateway.S1Engine.extractor.extract_text.return_value = ""
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = []
+        gateway.RESUME_SOURCE_FILENAMES["RESUME_SCAN.pdf"] = "scan.pdf"
+        saved_upload = SimpleNamespace(
+            path="internal/scan.pdf",
+            internal_filename="RESUME_SCAN.pdf",
+            source_filename="scan.pdf",
+        )
+
+        with (
+            patch.object(gateway, "save_ocr_bypass_ids") as save_bypass,
+            patch.object(gateway, "save_source_filename_map") as save_mapping,
+        ):
+            await gateway.process_upload_batch(batch_id, [saved_upload])
+
+        batch = gateway.ACTIVE_BATCHES[batch_id]
+        self.assertEqual(batch["status"], "succeeded")
+        self.assertEqual(batch["succeeded"], 1)
+        self.assertEqual(batch["failed"], 0)
+        self.assertEqual(batch["bypassed"], 1)
+        self.assertIn("RESUME_SCAN.pdf", gateway.OCR_BYPASS_RESUME_IDS)
+        save_bypass.assert_called_once()
+        save_mapping.assert_called_once()
+
+    async def test_ocr_bypass_candidate_enters_stage_two_without_faiss_result(self):
+        gateway.S1Engine.vectorizer = Mock()
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = []
+        gateway.OCR_BYPASS_RESUME_IDS.add("RESUME_SCAN.pdf")
+        gateway.RESUME_SOURCE_FILENAMES["RESUME_SCAN.pdf"] = "scan.pdf"
+        gateway.AIModelClient.call_decision_service = AsyncMock(
+            return_value={
+                "parsed_resume": parsed_resume(),
+                "ai_evaluation": ai_evaluation(),
+            }
+        )
+        task_id, task = gateway.create_task_record("Python", 1)
+
+        with (
+            patch.object(gateway.os.path, "isfile", return_value=True),
+            patch.object(
+                gateway,
+                "extract_recalled_resume",
+                AsyncMock(return_value=extraction_item("RESUME_SCAN.pdf")),
+            ) as extractor,
+        ):
+            await gateway.pipeline_worker(task_id, "Python", 1)
+
+        self.assertEqual(task["status"], "succeeded")
+        self.assertEqual(task["pool_stats"]["ocr_bypass_count"], 1)
+        extractor.assert_awaited_once_with("RESUME_SCAN.pdf")
+        gateway.S1Engine.vectorizer.encode.assert_not_called()
 
     async def test_ocr_failure_is_isolated_when_another_candidate_succeeds(self):
         resume_ids = ["RESUME_OK", "RESUME_MISSING"]
