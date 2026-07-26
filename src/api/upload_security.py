@@ -1,3 +1,4 @@
+import hashlib
 import os
 import uuid
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ class SavedUpload:
     internal_filename: str
     path: str
     size_bytes: int
+    sha256: str
 
 
 def configured_non_negative_int(name: str, default: int = 0) -> int:
@@ -86,6 +88,8 @@ async def save_pdf_upload(
     root.mkdir(parents=True, exist_ok=True)
     internal_filename, target, target_file = _create_internal_file(root)
     size_bytes = len(signature)
+    digest = hashlib.sha256()
+    digest.update(signature)
 
     try:
         with target_file:
@@ -95,6 +99,7 @@ async def save_pdf_upload(
                 if max_size_bytes > 0 and size_bytes > max_size_bytes:
                     raise UploadValidationError("FILE_TOO_LARGE")
                 target_file.write(chunk)
+                digest.update(chunk)
     except Exception:
         target.unlink(missing_ok=True)
         raise
@@ -104,4 +109,5 @@ async def save_pdf_upload(
         internal_filename=internal_filename,
         path=str(target),
         size_bytes=size_bytes,
+        sha256=digest.hexdigest(),
     )

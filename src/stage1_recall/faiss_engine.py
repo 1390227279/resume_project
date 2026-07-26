@@ -135,6 +135,60 @@ class FAISSEngine:
         self.doc_ids.extend(ids)
         logger.info(f"📥 [S1] 成功向 FAISS 添加 {len(ids)} 个文本分块，当前库内总片段数: {self.index.ntotal}")
 
+    def remove_documents(self, resume_ids: List[str]) -> int:
+        """删除指定简历的全部向量，并保持 doc_ids 与索引严格对齐。"""
+        targets = set(resume_ids)
+        if not targets or self.index.ntotal == 0:
+            return 0
+
+        keep_positions = [
+            position
+            for position, resume_id in enumerate(self.doc_ids)
+            if resume_id not in targets
+        ]
+        removed_count = len(self.doc_ids) - len(keep_positions)
+        if removed_count == 0:
+            return 0
+
+        cpu_index = (
+            faiss.index_gpu_to_cpu(self.index)
+            if self.use_gpu
+            else self.index
+        )
+        all_vectors = np.empty(
+            (cpu_index.ntotal, self.dimension),
+            dtype=np.float32,
+        )
+        cpu_index.reconstruct_n(0, cpu_index.ntotal, all_vectors)
+
+        rebuilt_cpu_index = faiss.IndexFlatIP(self.dimension)
+        if keep_positions:
+            kept_vectors = np.ascontiguousarray(
+                all_vectors[keep_positions],
+                dtype=np.float32,
+            )
+            rebuilt_cpu_index.add(kept_vectors)
+
+        try:
+            self.index = self._move_to_runtime_device(rebuilt_cpu_index)
+        except Exception as error:
+            logger.warning(
+                "FAISS 删除后无法恢复到 GPU，降级为 CPU: "
+                f"error_type={type(error).__name__}"
+            )
+            self.use_gpu = False
+            self._gpu_resources = None
+            self.index = rebuilt_cpu_index
+        self.doc_ids = [
+            self.doc_ids[position]
+            for position in keep_positions
+        ]
+        logger.info(
+            f"[S1] 已删除 {removed_count} 个向量，"
+            f"当前库内总片段数: {self.index.ntotal}"
+        )
+        return removed_count
+
     def search(self, query_vector: np.ndarray, top_k: int = 10) -> List[Dict]:
         """
         🚀 升级机制：基于 Max-Pooling 的分块去重聚合检索

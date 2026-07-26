@@ -49,6 +49,15 @@ from src.api.ocr_bypass_store import (
     load_ocr_bypass_ids,
     save_ocr_bypass_ids,
 )
+from src.api.resume_hash_store import (
+    load_resume_hashes,
+    save_resume_hashes,
+    sha256_file,
+)
+from src.api.runtime_state_store import (
+    load_runtime_state,
+    save_runtime_state,
+)
 from src.api.system_status import collect_service_status
 from src.api.task_events import (
     build_heartbeat_event,
@@ -71,18 +80,37 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
+ACTIVE_PIPELINE_TASKS: Dict[str, asyncio.Task] = {}
 RESUME_SOURCE_FILENAMES: Dict[str, str] = {}
 OCR_BYPASS_RESUME_IDS: set[str] = set()
+RESUME_FILE_HASHES: Dict[str, str] = {}
+PENDING_UPLOAD_HASHES: Dict[str, str] = {}
 S1_ENGINE_LOCK = asyncio.Lock()
+UPLOAD_STATE_LOCK = asyncio.Lock()
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
 FAISS_INDEX_PATH = os.path.join(VECTOR_DB_DIR, "faiss_index.bin")
 SOURCE_FILENAME_MAP_PATH = os.path.join(VECTOR_DB_DIR, "source_filenames.json")
 OCR_BYPASS_PATH = os.path.join(VECTOR_DB_DIR, "ocr_bypass.json")
+RESUME_HASH_PATH = os.path.join(VECTOR_DB_DIR, "resume_hashes.json")
+RUNTIME_STATE_PATH = os.path.join(VECTOR_DB_DIR, "runtime_state.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
-TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=0)
+TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=900)
+MAX_CONCURRENT_TASKS = max(
+    configured_non_negative_int("RESUME_MAX_CONCURRENT_TASKS", default=1),
+    1,
+)
+MAX_QUEUED_TASKS = configured_non_negative_int(
+    "RESUME_MAX_QUEUED_TASKS",
+    default=10,
+)
+MAX_PERSISTED_TASKS = max(
+    configured_non_negative_int("RESUME_MAX_PERSISTED_TASKS", default=200),
+    1,
+)
+TASK_EXECUTION_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
 SSE_POLL_SECONDS = 0.5
 SSE_HEARTBEAT_SECONDS = 15.0
 OCR_PAGE_MODE = os.getenv("RESUME_OCR_PAGE_MODE", "full").strip().lower()
@@ -94,8 +122,118 @@ class S1Engine:
     vectorizer = None
     faiss_engine = None
 
+
+def persist_runtime_state() -> None:
+    try:
+        save_runtime_state(
+            RUNTIME_STATE_PATH,
+            ACTIVE_TASKS,
+            ACTIVE_BATCHES,
+            max_tasks=MAX_PERSISTED_TASKS,
+            max_batches=MAX_PERSISTED_TASKS,
+        )
+    except Exception as error:
+        logger.error(
+            "[运行状态保存失败] "
+            f"error_type={type(error).__name__}"
+        )
+
+
+def update_task_record(task_id: str, **updates: Any) -> dict[str, Any]:
+    task = ACTIVE_TASKS[task_id]
+    task.update(updates)
+    persist_runtime_state()
+    return task
+
+
+def _restore_runtime_state() -> None:
+    try:
+        restored_tasks, restored_batches = load_runtime_state(
+            RUNTIME_STATE_PATH
+        )
+    except Exception as error:
+        logger.error(
+            "[运行状态恢复失败] "
+            f"error_type={type(error).__name__}"
+        )
+        return
+
+    recovered = False
+    for task in restored_tasks.values():
+        if task.get("status") in {"queued", "running"}:
+            task.update(
+                {
+                    "status": "failed",
+                    "is_done": True,
+                    "msg": "服务重启导致任务中断，可重新提交",
+                    "error": {
+                        "type": "TASK_INTERRUPTED",
+                        "message": "服务重启导致任务中断",
+                        "retryable": True,
+                    },
+                }
+            )
+            recovered = True
+    for batch in restored_batches.values():
+        if batch.get("status") in {"queued", "running"}:
+            batch["status"] = "failed"
+            batch["failed"] = max(
+                int(batch.get("failed", 0)),
+                int(batch.get("total", 0))
+                - int(batch.get("succeeded", 0)),
+            )
+            batch.setdefault("errors", []).append(
+                {
+                    "filename": "",
+                    "reason": "SERVICE_RESTARTED",
+                }
+            )
+            recovered = True
+
+    ACTIVE_TASKS.clear()
+    ACTIVE_TASKS.update(restored_tasks)
+    ACTIVE_BATCHES.clear()
+    ACTIVE_BATCHES.update(restored_batches)
+    if recovered:
+        persist_runtime_state()
+
+
+def _reconcile_resume_hashes(allowed_resume_ids: set[str]) -> None:
+    try:
+        restored_hashes = load_resume_hashes(
+            RESUME_HASH_PATH,
+            RAW_RESUME_DIR,
+            allowed_resume_ids,
+        )
+    except Exception as error:
+        logger.error(
+            "[简历指纹恢复失败，将重新计算] "
+            f"error_type={type(error).__name__}"
+        )
+        restored_hashes = {}
+
+    changed = set(restored_hashes) != allowed_resume_ids
+    for resume_id in sorted(allowed_resume_ids):
+        if resume_id in restored_hashes:
+            continue
+        resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
+        try:
+            restored_hashes[resume_id] = sha256_file(resume_path)
+        except OSError as error:
+            logger.warning(
+                "[简历指纹计算失败] "
+                f"resume_id={resume_id}, "
+                f"error_type={type(error).__name__}"
+            )
+
+    RESUME_FILE_HASHES.clear()
+    RESUME_FILE_HASHES.update(restored_hashes)
+    if changed or not os.path.isfile(RESUME_HASH_PATH):
+        save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _restore_runtime_state()
     logger.info("🚀 [主网关] 正在装载 Stage 1 算力防火墙...")
     S1Engine.extractor = PDFExtractor()
     S1Engine.vectorizer = ResumeVectorizer()
@@ -126,10 +264,10 @@ async def lifespan(app: FastAPI):
             f"error_type={type(error).__name__}"
         )
 
+    allowed_resume_ids = set(
+        getattr(S1Engine.faiss_engine, "doc_ids", [])
+    ) | OCR_BYPASS_RESUME_IDS
     try:
-        allowed_resume_ids = set(
-            getattr(S1Engine.faiss_engine, "doc_ids", [])
-        ) | OCR_BYPASS_RESUME_IDS
         RESUME_SOURCE_FILENAMES.clear()
         RESUME_SOURCE_FILENAMES.update(
             load_source_filename_map(
@@ -143,11 +281,25 @@ async def lifespan(app: FastAPI):
             f"error_type={type(error).__name__}"
         )
 
+    try:
+        _reconcile_resume_hashes(allowed_resume_ids)
+    except Exception as error:
+        logger.error(
+            "[主网关] 简历指纹初始化失败: "
+            f"error_type={type(error).__name__}"
+        )
+
     logger.info(
         "✅ [主网关] 引擎就绪！"
         f" OCR旁路简历数量={len(OCR_BYPASS_RESUME_IDS)}"
     )
     yield
+    running_tasks = list(ACTIVE_PIPELINE_TASKS.values())
+    for running_task in running_tasks:
+        running_task.cancel()
+    if running_tasks:
+        await asyncio.gather(*running_tasks, return_exceptions=True)
+    persist_runtime_state()
     logger.info("🛑 [主网关] 正在关闭...")
 
 app = FastAPI(title="Nexus Core API", lifespan=lifespan)
@@ -234,6 +386,8 @@ async def get_system_capabilities(request: Request):
             "target_count_min": 1,
             "target_count_max": 50,
             "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
+            "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
+            "max_queued_tasks": MAX_QUEUED_TASKS,
             "ocr_page_mode": OCR_PAGE_MODE,
         },
     )
@@ -344,11 +498,16 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
     top_candidates = []
-    task.update({"status": "running"})
+    update_task_record(task_id, status="running")
     
     try:
         # --- 漏斗 1: 极速召回 ---
-        task.update({"stage": 1, "progress": 10, "msg": "FAISS 向量检索中..."})
+        update_task_record(
+            task_id,
+            stage=1,
+            progress=10,
+            msg="FAISS 向量检索中...",
+        )
         async with S1_ENGINE_LOCK:
             indexed_resume_ids = set(
                 getattr(S1Engine.faiss_engine, "doc_ids", [])
@@ -375,21 +534,29 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         recalled_filenames = [res["resume_id"] for res in search_results]
         selected_filenames = list(
             dict.fromkeys(recalled_filenames + bypass_filenames)
-        )
+        )[:target_count]
         initial_resume_ids = indexed_resume_ids | set(bypass_filenames)
-        task["pool_stats"] = {
-            "initial_count": len(initial_resume_ids),
-            "survived_count": len(selected_filenames),
-            "ocr_bypass_count": len(bypass_filenames),
-        }
+        update_task_record(
+            task_id,
+            pool_stats={
+                "initial_count": len(initial_resume_ids),
+                "survived_count": len(selected_filenames),
+                "ocr_bypass_count": len(bypass_filenames),
+            },
+        )
         
         if not selected_filenames:
             raise ValueError("候选简历池为空！请确认是否已入库简历。")
             
-        task.update({"progress": 25})
+        update_task_record(task_id, progress=25)
         
         # --- 漏斗 2: 视觉提取 (处理多页长图) ---
-        task.update({"stage": 2, "progress": 25, "msg": "DeepSeek-OCR 简历解析中..."})
+        update_task_record(
+            task_id,
+            stage=2,
+            progress=25,
+            msg="DeepSeek-OCR 简历解析中...",
+        )
         parsed_results = []
         candidate_failures = []
         for idx, filename in enumerate(selected_filenames):
@@ -410,28 +577,26 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                     )
                 )
             finally:
-                task.update(
-                    {
-                        "progress": scaled_progress(
-                            25,
-                            45,
-                            idx + 1,
-                            len(selected_filenames),
-                        )
-                    }
+                update_task_record(
+                    task_id,
+                    progress=scaled_progress(
+                        25,
+                        45,
+                        idx + 1,
+                        len(selected_filenames),
+                    ),
                 )
 
         if not parsed_results:
             aggregate_error = aggregate_candidate_error(candidate_failures)
-            task.update(
-                {
-                    "candidate_summary": candidate_summary(
-                        len(selected_filenames),
-                        0,
-                        candidate_failures,
-                    ),
-                    "candidate_errors": candidate_failures,
-                }
+            update_task_record(
+                task_id,
+                candidate_summary=candidate_summary(
+                    len(selected_filenames),
+                    0,
+                    candidate_failures,
+                ),
+                candidate_errors=candidate_failures,
             )
             raise AIModelServiceError(
                 aggregate_error["message"],
@@ -440,9 +605,13 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             )
 
         # --- 漏斗 3: 逻辑精排 (直接 JSON 只评估，其他路径联合抽取) ---
-        task.update({"stage": 3, "progress": 70, "msg": "Qwen-7B 结构校验与评估中..."})
+        update_task_record(
+            task_id,
+            stage=3,
+            progress=70,
+            msg="Qwen-7B 结构校验与评估中...",
+        )
 
-        # 🚀 并行化：asyncio.gather 同时向 S3 发起全部请求，流水线吞吐提升 N 倍
         async def evaluate_one(item):
             s3_output = await AIModelClient.call_decision_service(
                 jd_text,
@@ -451,27 +620,25 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             )
             return item, s3_output
 
-        s3_coros = [evaluate_one(item) for item in parsed_results]
-        s3_results = await asyncio.gather(*s3_coros, return_exceptions=True)
-
-        for idx, result in enumerate(s3_results):
-            item = parsed_results[idx]
-            if isinstance(result, Exception):
+        # Qwen 只有一份模型实例。串行评估可避免多个 generate 同时抢占显存。
+        for idx, item in enumerate(parsed_results):
+            try:
+                result_item, s3_output = await evaluate_one(item)
+            except Exception as error:
                 logger.error(
-                    f"[S3 并行请求失败] idx={idx}, "
-                    f"error_type={type(result).__name__}"
+                    f"[S3 请求失败] idx={idx}, "
+                    f"error_type={type(error).__name__}"
                 )
                 candidate_failures.append(
                     build_candidate_failure(
                         item["resume_id"],
                         item["source_filename"],
                         "decision",
-                        result,
+                        error,
                     )
                 )
             else:
                 try:
-                    result_item, s3_output = result
                     if not isinstance(s3_output, dict):
                         raise AIModelServiceError(
                             "决策模型响应不合法",
@@ -506,28 +673,26 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                             error,
                         )
                     )
-            task.update(
-                {
-                    "progress": scaled_progress(
-                        70,
-                        29,
-                        idx + 1,
-                        len(parsed_results),
-                    )
-                }
+            update_task_record(
+                task_id,
+                progress=scaled_progress(
+                    70,
+                    29,
+                    idx + 1,
+                    len(parsed_results),
+                ),
             )
 
         if not top_candidates:
             aggregate_error = aggregate_candidate_error(candidate_failures)
-            task.update(
-                {
-                    "candidate_summary": candidate_summary(
-                        len(selected_filenames),
-                        0,
-                        candidate_failures,
-                    ),
-                    "candidate_errors": candidate_failures,
-                }
+            update_task_record(
+                task_id,
+                candidate_summary=candidate_summary(
+                    len(selected_filenames),
+                    0,
+                    candidate_failures,
+                ),
+                candidate_errors=candidate_failures,
             )
             raise AIModelServiceError(
                 aggregate_error["message"],
@@ -542,46 +707,117 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             len(top_candidates),
             candidate_failures,
         )
-        task.update({
-            "status": "succeeded",
-            "stage": 4,
-            "is_done": True,
-            "results": top_candidates,
-            "msg": "评估完成" if not candidate_failures else "评估完成，部分候选人处理失败",
-            "progress": 100,
-            "error": None,
-            "candidate_summary": summary,
-            "candidate_errors": candidate_failures,
-        })
+        update_task_record(
+            task_id,
+            status="succeeded",
+            stage=4,
+            is_done=True,
+            results=top_candidates,
+            msg=(
+                "评估完成"
+                if not candidate_failures
+                else "评估完成，部分候选人处理失败"
+            ),
+            progress=100,
+            error=None,
+            candidate_summary=summary,
+            candidate_errors=candidate_failures,
+        )
 
     except AIModelServiceError as e:
         logger.error(
             f"❌ [流水线模型服务异常] error_type={e.error_type}"
         )
-        task.update({
-            "status": "failed",
-            "is_done": True,
-            "msg": str(e),
-            "error": {
+        update_task_record(
+            task_id,
+            status="failed",
+            is_done=True,
+            msg=str(e),
+            error={
                 "type": e.error_type,
                 "message": str(e),
                 "retryable": e.retryable,
             },
-        })
+        )
     except Exception as e:
         logger.error(f"❌ [流水线异常] error_type={type(e).__name__}")
-        task.update({
-            "status": "failed",
-            "is_done": True,
-            "msg": "任务处理失败",
-            "error": {
+        update_task_record(
+            task_id,
+            status="failed",
+            is_done=True,
+            msg="任务处理失败",
+            error={
                 "type": "INTERNAL_ERROR",
                 "message": "任务处理失败",
                 "retryable": False,
             },
-        })
+        )
     finally:
+        persist_runtime_state()
         logger.info(f"🧹 [{task_id}] 流水线结束，触发 V100 显存清理...")
+        VRAMMonitor.check_and_clean(threshold_mb=28000)
+
+
+def task_capacity_reached() -> bool:
+    active_count = sum(
+        1
+        for task in ACTIVE_TASKS.values()
+        if task.get("status") in {"queued", "running"}
+    )
+    return active_count >= MAX_CONCURRENT_TASKS + MAX_QUEUED_TASKS
+
+
+async def run_pipeline_controlled(
+    task_id: str,
+    jd_text: str,
+    target_count: int,
+) -> None:
+    current_task = asyncio.current_task()
+    if current_task is not None:
+        ACTIVE_PIPELINE_TASKS[task_id] = current_task
+
+    try:
+        async with TASK_EXECUTION_SEMAPHORE:
+            task = ACTIVE_TASKS.get(task_id)
+            if task is None or task.get("is_done"):
+                return
+            if TASK_TIMEOUT_SECONDS > 0:
+                await asyncio.wait_for(
+                    pipeline_worker(task_id, jd_text, target_count),
+                    timeout=TASK_TIMEOUT_SECONDS,
+                )
+            else:
+                await pipeline_worker(task_id, jd_text, target_count)
+    except asyncio.TimeoutError:
+        logger.error(f"[任务总超时] task_id={task_id}")
+        update_task_record(
+            task_id,
+            status="failed",
+            is_done=True,
+            msg="任务处理超时",
+            error={
+                "type": "MODEL_TIMEOUT",
+                "message": "任务处理超过总时限",
+                "retryable": True,
+            },
+        )
+    except asyncio.CancelledError:
+        logger.info(f"[任务已取消] task_id={task_id}")
+        update_task_record(
+            task_id,
+            status="cancelled",
+            is_done=True,
+            msg="任务已取消",
+            error={
+                "type": "TASK_CANCELLED",
+                "message": "任务已由用户取消",
+                "retryable": False,
+            },
+        )
+    finally:
+        if ACTIVE_PIPELINE_TASKS.get(task_id) is current_task:
+            ACTIVE_PIPELINE_TASKS.pop(task_id, None)
+        persist_runtime_state()
         VRAMMonitor.check_and_clean(threshold_mb=28000)
 
 
@@ -609,6 +845,7 @@ def create_task_record(
         },
     }
     ACTIVE_TASKS[task_id] = task
+    persist_runtime_state()
     return task_id, task
 
 @app.post("/api/v1/task/submit")
@@ -617,8 +854,21 @@ async def submit_task(
     background_tasks: BackgroundTasks,
     request: Request,
 ):
+    if task_capacity_reached():
+        return error_response(
+            request=request,
+            status_code=429,
+            msg="任务队列已满，请稍后重试",
+            error_type="TASK_QUEUE_FULL",
+            retryable=True,
+        )
     task_id, task = create_task_record(req.jd_text, req.target_count)
-    background_tasks.add_task(pipeline_worker, task_id, req.jd_text, req.target_count)
+    background_tasks.add_task(
+        run_pipeline_controlled,
+        task_id,
+        req.jd_text,
+        req.target_count,
+    )
     return api_response(
         request=request,
         status_code=202,
@@ -666,13 +916,21 @@ async def retry_task(
             error_type="TASK_NOT_RETRYABLE",
         )
 
+    if task_capacity_reached():
+        return error_response(
+            request=request,
+            status_code=429,
+            msg="任务队列已满，请稍后重试",
+            error_type="TASK_QUEUE_FULL",
+            retryable=True,
+        )
     new_task_id, new_task = create_task_record(
         jd_text,
         target_count,
         retry_of=task_id,
     )
     background_tasks.add_task(
-        pipeline_worker,
+        run_pipeline_controlled,
         new_task_id,
         jd_text,
         target_count,
@@ -688,6 +946,51 @@ async def retry_task(
             "created_at": new_task["created_at"],
         },
     )
+
+
+@app.post("/api/v1/task/{task_id}/cancel")
+async def cancel_task(task_id: str, request: Request):
+    task = ACTIVE_TASKS.get(task_id)
+    if task is None:
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="任务不存在",
+            error_type="TASK_NOT_FOUND",
+        )
+    if task.get("is_done"):
+        return error_response(
+            request=request,
+            status_code=409,
+            msg="任务已经结束，无法取消",
+            error_type="TASK_ALREADY_FINISHED",
+        )
+
+    running_task = ACTIVE_PIPELINE_TASKS.get(task_id)
+    if running_task is not None:
+        running_task.cancel()
+    else:
+        update_task_record(
+            task_id,
+            status="cancelled",
+            is_done=True,
+            msg="任务已取消",
+            error={
+                "type": "TASK_CANCELLED",
+                "message": "任务已由用户取消",
+                "retryable": False,
+            },
+        )
+    return api_response(
+        request=request,
+        status_code=202,
+        msg="取消请求已接收",
+        data={
+            "task_id": task_id,
+            "status": "cancelling" if running_task is not None else "cancelled",
+        },
+    )
+
 
 @app.get("/api/v1/task/stream/{task_id}")
 async def stream_task_progress(task_id: str, request: Request):
@@ -757,12 +1060,14 @@ async def get_task_result(task_id: str, request: Request):
             msg="任务不存在",
             error_type="TASK_NOT_FOUND",
         )
-    if task.get("status") == "failed":
+    if task.get("status") in {"failed", "cancelled"}:
         task_error = task.get("error") or {}
         error_type = task_error.get("type", "INTERNAL_ERROR")
         status_code = {
             "MODEL_TIMEOUT": 504,
             "MODEL_SERVICE_UNAVAILABLE": 503,
+            "TASK_INTERRUPTED": 503,
+            "TASK_CANCELLED": 409,
         }.get(error_type, 500)
         return error_response(
             request=request,
@@ -813,7 +1118,7 @@ async def get_task_status(task_id: str, request: Request):
     }
     if task.get("retry_of"):
         data["retry_of"] = task["retry_of"]
-    if task.get("status") == "failed":
+    if task.get("status") in {"failed", "cancelled"}:
         data["error"] = task.get("error")
     if task.get("candidate_summary") is not None:
         data["summary"] = task["candidate_summary"]
@@ -830,10 +1135,11 @@ async def get_task_status(task_id: str, request: Request):
 def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
     batch = ACTIVE_BATCHES[batch_id]
     batch["status"] = "running"
-    texts = []
-    doc_ids = []
-    pending_filenames = []
+    persist_runtime_state()
+    text_uploads = []
     bypass_uploads = []
+    failed_uploads = []
+    errors = []
 
     for saved_upload in saved_uploads:
         try:
@@ -843,54 +1149,35 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
                 f"❌ [入库文本提取失败] batch_id={batch_id}, "
                 f"error_type={type(e).__name__}"
             )
-            text = ""
+            failed_uploads.append(saved_upload)
+            errors.append(
+                {
+                    "filename": saved_upload.source_filename,
+                    "reason": "PDF_EXTRACTION_FAILED",
+                }
+            )
+            continue
 
         if text and len(text) > 20:
-            texts.append(text)
-            doc_ids.append(saved_upload.internal_filename)
-            pending_filenames.append(saved_upload.source_filename)
+            text_uploads.append((saved_upload, text))
         else:
             bypass_uploads.append(saved_upload)
 
+    successful_uploads = list(bypass_uploads)
+    new_bypass_ids = {
+        saved_upload.internal_filename
+        for saved_upload in bypass_uploads
+    }
     if bypass_uploads:
-        new_bypass_ids = {
-            saved_upload.internal_filename
-            for saved_upload in bypass_uploads
-        }
         OCR_BYPASS_RESUME_IDS.update(new_bypass_ids)
-        try:
-            save_ocr_bypass_ids(
-                OCR_BYPASS_PATH,
-                OCR_BYPASS_RESUME_IDS,
-            )
-            save_source_filename_map(
-                SOURCE_FILENAME_MAP_PATH,
-                RESUME_SOURCE_FILENAMES,
-                set(getattr(S1Engine.faiss_engine, "doc_ids", []))
-                | OCR_BYPASS_RESUME_IDS,
-            )
-            batch["processed"] += len(bypass_uploads)
-            batch["succeeded"] += len(bypass_uploads)
-            batch["bypassed"] = batch.get("bypassed", 0) + len(
-                bypass_uploads
-            )
-        except Exception as error:
-            OCR_BYPASS_RESUME_IDS.difference_update(new_bypass_ids)
-            logger.error(
-                f"❌ [OCR旁路登记失败] batch_id={batch_id}, "
-                f"error_type={type(error).__name__}"
-            )
-            batch["processed"] += len(bypass_uploads)
-            batch["failed"] += len(bypass_uploads)
-            batch["errors"].extend(
-                {
-                    "filename": saved_upload.source_filename,
-                    "reason": "OCR_BYPASS_PERSIST_FAILED",
-                }
-                for saved_upload in bypass_uploads
-            )
 
-    if texts:
+    indexed_uploads = []
+    if text_uploads:
+        texts = [text for _, text in text_uploads]
+        doc_ids = [
+            saved_upload.internal_filename
+            for saved_upload, _ in text_uploads
+        ]
         try:
             vectors_np, expanded_doc_ids = S1Engine.vectorizer.encode_resumes(
                 texts,
@@ -899,41 +1186,228 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
             if vectors_np is None:
                 raise RuntimeError("向量化未返回结果")
             S1Engine.faiss_engine.build_index(vectors_np, expanded_doc_ids)
-            save_source_filename_map(
-                SOURCE_FILENAME_MAP_PATH,
-                RESUME_SOURCE_FILENAMES,
-                set(S1Engine.faiss_engine.doc_ids)
-                | OCR_BYPASS_RESUME_IDS,
-            )
-            if hasattr(S1Engine.faiss_engine, "save_index"):
-                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
-            batch["processed"] += len(texts)
-            batch["succeeded"] += len(texts)
-        except Exception as e:
+            indexed_uploads = [
+                saved_upload
+                for saved_upload, _ in text_uploads
+            ]
+            successful_uploads.extend(indexed_uploads)
+        except Exception as error:
             logger.error(
                 f"❌ [入库向量化失败] batch_id={batch_id}, "
-                f"error_type={type(e).__name__}"
+                f"error_type={type(error).__name__}"
             )
-            batch["processed"] += len(texts)
-            batch["failed"] += len(texts)
-            batch["errors"].extend(
+            if hasattr(S1Engine.faiss_engine, "remove_documents"):
+                try:
+                    S1Engine.faiss_engine.remove_documents(doc_ids)
+                except Exception as rollback_error:
+                    logger.error(
+                        f"❌ [入库向量回滚失败] batch_id={batch_id}, "
+                        f"error_type={type(rollback_error).__name__}"
+                    )
+            failed_uploads.extend(
+                saved_upload
+                for saved_upload, _ in text_uploads
+            )
+            errors.extend(
                 {
                     "filename": filename,
                     "reason": "INDEXING_FAILED",
                 }
-                for filename in pending_filenames
+                for filename in (
+                    saved_upload.source_filename
+                    for saved_upload, _ in text_uploads
+                )
             )
 
-    batch["status"] = "succeeded" if batch["succeeded"] > 0 else "failed"
+    for saved_upload in successful_uploads:
+        digest = getattr(saved_upload, "sha256", "")
+        if isinstance(digest, str) and len(digest) == 64:
+            RESUME_FILE_HASHES[saved_upload.internal_filename] = digest
+
+    try:
+        if successful_uploads:
+            save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
+            if hasattr(S1Engine.faiss_engine, "save_index"):
+                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+            allowed_resume_ids = set(
+                getattr(S1Engine.faiss_engine, "doc_ids", [])
+            ) | OCR_BYPASS_RESUME_IDS
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                allowed_resume_ids,
+            )
+            save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+    except Exception as error:
+        logger.error(
+            f"❌ [入库元数据保存失败] batch_id={batch_id}, "
+            f"error_type={type(error).__name__}"
+        )
+        rollback_ids = [
+            saved_upload.internal_filename
+            for saved_upload in successful_uploads
+        ]
+        OCR_BYPASS_RESUME_IDS.difference_update(rollback_ids)
+        if hasattr(S1Engine.faiss_engine, "remove_documents"):
+            S1Engine.faiss_engine.remove_documents(rollback_ids)
+        for resume_id in rollback_ids:
+            RESUME_SOURCE_FILENAMES.pop(resume_id, None)
+            RESUME_FILE_HASHES.pop(resume_id, None)
+        failed_uploads.extend(successful_uploads)
+        errors.extend(
+            {
+                "filename": saved_upload.source_filename,
+                "reason": "METADATA_PERSIST_FAILED",
+            }
+            for saved_upload in successful_uploads
+        )
+        successful_uploads = []
+        try:
+            save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
+            if hasattr(S1Engine.faiss_engine, "save_index"):
+                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+                | OCR_BYPASS_RESUME_IDS,
+            )
+            save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+        except Exception as rollback_error:
+            logger.error(
+                f"❌ [入库回滚保存失败] batch_id={batch_id}, "
+                f"error_type={type(rollback_error).__name__}"
+            )
+
+    unique_failed_uploads = list({
+        saved_upload.internal_filename: saved_upload
+        for saved_upload in failed_uploads
+    }.values())
+    for saved_upload in unique_failed_uploads:
+        resume_id = saved_upload.internal_filename
+        OCR_BYPASS_RESUME_IDS.discard(resume_id)
+        RESUME_SOURCE_FILENAMES.pop(resume_id, None)
+        RESUME_FILE_HASHES.pop(resume_id, None)
+        try:
+            os.remove(saved_upload.path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            logger.warning(
+                f"[失败文件清理失败] batch_id={batch_id}, "
+                f"error_type={type(error).__name__}"
+            )
+
+    succeeded_count = len(successful_uploads)
+    failed_count = len(unique_failed_uploads)
+    batch.update(
+        {
+            "status": "succeeded" if succeeded_count > 0 else "failed",
+            "processed": succeeded_count + failed_count,
+            "succeeded": succeeded_count,
+            "failed": failed_count,
+            "bypassed": sum(
+                1
+                for saved_upload in successful_uploads
+                if saved_upload.internal_filename in new_bypass_ids
+            ),
+            "errors": errors,
+        }
+    )
+    persist_runtime_state()
+
+
+def _cleanup_unexpected_upload_batch(
+    batch_id: str,
+    saved_uploads: list[Any],
+) -> None:
+    resume_ids = [
+        saved_upload.internal_filename
+        for saved_upload in saved_uploads
+    ]
+    try:
+        if hasattr(S1Engine.faiss_engine, "remove_documents"):
+            S1Engine.faiss_engine.remove_documents(resume_ids)
+        OCR_BYPASS_RESUME_IDS.difference_update(resume_ids)
+        for resume_id in resume_ids:
+            RESUME_SOURCE_FILENAMES.pop(resume_id, None)
+            RESUME_FILE_HASHES.pop(resume_id, None)
+
+        save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
+        if hasattr(S1Engine.faiss_engine, "save_index"):
+            S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+        save_source_filename_map(
+            SOURCE_FILENAME_MAP_PATH,
+            RESUME_SOURCE_FILENAMES,
+            set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+            | OCR_BYPASS_RESUME_IDS,
+        )
+        save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+    except Exception as cleanup_error:
+        logger.error(
+            f"❌ [异常批次元数据清理失败] batch_id={batch_id}, "
+            f"error_type={type(cleanup_error).__name__}"
+        )
+
+    for saved_upload in saved_uploads:
+        try:
+            os.remove(saved_upload.path)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            logger.warning(
+                f"[异常批次文件清理失败] batch_id={batch_id}, "
+                f"error_type={type(cleanup_error).__name__}"
+            )
+
+    batch = ACTIVE_BATCHES.get(batch_id)
+    if batch is not None and batch.get("status") != "succeeded":
+        batch.update(
+            {
+                "status": "failed",
+                "processed": len(saved_uploads),
+                "succeeded": 0,
+                "failed": len(saved_uploads),
+                "bypassed": 0,
+                "errors": [
+                    {
+                        "filename": saved_upload.source_filename,
+                        "reason": "BATCH_PROCESSING_FAILED",
+                    }
+                    for saved_upload in saved_uploads
+                ],
+            }
+        )
+        persist_runtime_state()
 
 
 async def process_upload_batch(batch_id: str, saved_uploads: list[Any]):
-    async with S1_ENGINE_LOCK:
-        await asyncio.to_thread(
-            _process_upload_batch_sync,
-            batch_id,
-            saved_uploads,
+    try:
+        async with S1_ENGINE_LOCK:
+            await asyncio.to_thread(
+                _process_upload_batch_sync,
+                batch_id,
+                saved_uploads,
+            )
+    except Exception as error:
+        logger.error(
+            f"❌ [入库批处理异常] batch_id={batch_id}, "
+            f"error_type={type(error).__name__}"
         )
+        async with S1_ENGINE_LOCK:
+            await asyncio.to_thread(
+                _cleanup_unexpected_upload_batch,
+                batch_id,
+                saved_uploads,
+            )
+    finally:
+        async with UPLOAD_STATE_LOCK:
+            for saved_upload in saved_uploads:
+                digest = getattr(saved_upload, "sha256", "")
+                if PENDING_UPLOAD_HASHES.get(digest) == (
+                    saved_upload.internal_filename
+                ):
+                    PENDING_UPLOAD_HASHES.pop(digest, None)
 
 
 @app.get("/api/v1/database/batch/{batch_id}")
@@ -963,6 +1437,187 @@ async def get_batch_status(batch_id: str, request: Request):
     )
 
 
+@app.get("/api/v1/database/resumes")
+async def list_database_resumes(request: Request):
+    async with S1_ENGINE_LOCK:
+        resume_ids = sorted(
+            set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+            | OCR_BYPASS_RESUME_IDS
+        )
+        resumes = []
+        for resume_id in resume_ids:
+            resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
+            if not os.path.isfile(resume_path):
+                continue
+            resumes.append(
+                {
+                    "resume_id": resume_id,
+                    "source_filename": RESUME_SOURCE_FILENAMES.get(
+                        resume_id,
+                        resume_id,
+                    ),
+                    "size_bytes": os.path.getsize(resume_path),
+                    "recall_mode": (
+                        "ocr_bypass"
+                        if resume_id in OCR_BYPASS_RESUME_IDS
+                        else "faiss"
+                    ),
+                }
+            )
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="操作成功",
+        data={
+            "total": len(resumes),
+            "resumes": resumes,
+        },
+    )
+
+
+@app.delete("/api/v1/database/resume/{resume_id}")
+async def delete_database_resume(resume_id: str, request: Request):
+    if (
+        os.path.basename(resume_id) != resume_id
+        or not resume_id.startswith("RESUME_")
+        or not resume_id.lower().endswith(".pdf")
+    ):
+        return error_response(
+            request=request,
+            status_code=422,
+            msg="简历ID不合法",
+            error_type="VALIDATION_ERROR",
+        )
+    if any(
+        task.get("status") in {"queued", "running"}
+        for task in ACTIVE_TASKS.values()
+    ) or any(
+        batch.get("status") in {"queued", "running"}
+        for batch in ACTIVE_BATCHES.values()
+    ):
+        return error_response(
+            request=request,
+            status_code=409,
+            msg="系统正在处理任务，请结束后再删除简历",
+            error_type="DATABASE_BUSY",
+        )
+
+    async with S1_ENGINE_LOCK:
+        indexed_ids = set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+        resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
+        exists = (
+            resume_id in indexed_ids
+            or resume_id in OCR_BYPASS_RESUME_IDS
+            or resume_id in RESUME_FILE_HASHES
+            or os.path.isfile(resume_path)
+        )
+        if not exists:
+            return error_response(
+                request=request,
+                status_code=404,
+                msg="简历不存在",
+                error_type="RESUME_NOT_FOUND",
+            )
+
+        had_source_mapping = resume_id in RESUME_SOURCE_FILENAMES
+        source_filename = RESUME_SOURCE_FILENAMES.get(resume_id, resume_id)
+        previous_digest = RESUME_FILE_HASHES.get(resume_id)
+        was_bypassed = resume_id in OCR_BYPASS_RESUME_IDS
+        tombstone_path = (
+            f"{resume_path}.{uuid.uuid4().hex[:8]}.deleting"
+        )
+        file_moved = False
+        if os.path.isfile(resume_path):
+            os.replace(resume_path, tombstone_path)
+            file_moved = True
+
+        try:
+            removed_vectors = 0
+            if hasattr(S1Engine.faiss_engine, "remove_documents"):
+                removed_vectors = S1Engine.faiss_engine.remove_documents(
+                    [resume_id]
+                )
+            OCR_BYPASS_RESUME_IDS.discard(resume_id)
+            RESUME_SOURCE_FILENAMES.pop(resume_id, None)
+            RESUME_FILE_HASHES.pop(resume_id, None)
+
+            allowed_resume_ids = set(
+                getattr(S1Engine.faiss_engine, "doc_ids", [])
+            ) | OCR_BYPASS_RESUME_IDS
+            save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                allowed_resume_ids,
+            )
+            save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+            if hasattr(S1Engine.faiss_engine, "save_index"):
+                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+        except Exception as error:
+            logger.error(
+                "[简历删除失败] "
+                f"error_type={type(error).__name__}"
+            )
+            if file_moved and os.path.isfile(tombstone_path):
+                os.replace(tombstone_path, resume_path)
+            if os.path.isfile(FAISS_INDEX_PATH):
+                try:
+                    S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
+                except Exception:
+                    pass
+            if was_bypassed:
+                OCR_BYPASS_RESUME_IDS.add(resume_id)
+            if had_source_mapping:
+                RESUME_SOURCE_FILENAMES[resume_id] = source_filename
+            if previous_digest is not None:
+                RESUME_FILE_HASHES[resume_id] = previous_digest
+            try:
+                save_ocr_bypass_ids(
+                    OCR_BYPASS_PATH,
+                    OCR_BYPASS_RESUME_IDS,
+                )
+                save_source_filename_map(
+                    SOURCE_FILENAME_MAP_PATH,
+                    RESUME_SOURCE_FILENAMES,
+                    set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+                    | OCR_BYPASS_RESUME_IDS,
+                )
+                save_resume_hashes(
+                    RESUME_HASH_PATH,
+                    RESUME_FILE_HASHES,
+                )
+            except Exception as rollback_error:
+                logger.error(
+                    "[简历删除回滚保存失败] "
+                    f"error_type={type(rollback_error).__name__}"
+                )
+            return error_response(
+                request=request,
+                status_code=500,
+                msg="简历删除失败",
+                error_type="DATABASE_DELETE_FAILED",
+            )
+
+        if file_moved:
+            try:
+                os.remove(tombstone_path)
+            except OSError as error:
+                logger.warning(
+                    "[简历文件延迟清理失败] "
+                    f"error_type={type(error).__name__}"
+                )
+        return api_response(
+            request=request,
+            status_code=200,
+            msg="简历已删除",
+            data={
+                "resume_id": resume_id,
+                "source_filename": source_filename,
+                "removed_vectors": removed_vectors,
+            },
+        )
+
+
 @app.post("/api/v1/database/upload")
 async def upload_database(
     request: Request,
@@ -989,6 +1644,27 @@ async def upload_database(
                 RAW_RESUME_DIR,
                 max_size_bytes=MAX_FILE_SIZE_BYTES,
             )
+            async with UPLOAD_STATE_LOCK:
+                existing_resume_id = next(
+                    (
+                        resume_id
+                        for resume_id, digest in RESUME_FILE_HASHES.items()
+                        if digest == saved_upload.sha256
+                    ),
+                    None,
+                )
+                pending_resume_id = PENDING_UPLOAD_HASHES.get(
+                    saved_upload.sha256
+                )
+                if existing_resume_id or pending_resume_id:
+                    try:
+                        os.remove(saved_upload.path)
+                    except FileNotFoundError:
+                        pass
+                    raise UploadValidationError("DUPLICATE_CONTENT")
+                PENDING_UPLOAD_HASHES[
+                    saved_upload.sha256
+                ] = saved_upload.internal_filename
             seen_filenames.add(normalized_filename)
             RESUME_SOURCE_FILENAMES[
                 saved_upload.internal_filename
@@ -1016,6 +1692,7 @@ async def upload_database(
         "bypassed": 0,
         "errors": [],
     }
+    persist_runtime_state()
     background_tasks.add_task(process_upload_batch, batch_id, saved_uploads)
     return api_response(
         request=request,

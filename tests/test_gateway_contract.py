@@ -1,6 +1,10 @@
 import importlib
+import asyncio
+import hashlib
 import json
+import os
 import sys
+import tempfile
 import types
 import unittest
 from types import SimpleNamespace
@@ -127,10 +131,19 @@ def extraction_item(resume_id: str) -> dict:
 
 class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.persist_patcher = patch.object(
+            gateway,
+            "persist_runtime_state",
+        )
+        self.persist_patcher.start()
+        self.addCleanup(self.persist_patcher.stop)
         gateway.ACTIVE_TASKS.clear()
         gateway.ACTIVE_BATCHES.clear()
+        gateway.ACTIVE_PIPELINE_TASKS.clear()
         gateway.RESUME_SOURCE_FILENAMES.clear()
         gateway.OCR_BYPASS_RESUME_IDS.clear()
+        gateway.RESUME_FILE_HASHES.clear()
+        gateway.PENDING_UPLOAD_HASHES.clear()
 
     def prepare_pipeline(self, resume_ids: list[str]):
         tensor = Mock()
@@ -153,7 +166,158 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["data"]["max_file_size_mb"], 10)
         self.assertEqual(body["data"]["max_files_per_batch"], 20)
-        self.assertEqual(body["data"]["task_timeout_seconds"], 0)
+        self.assertEqual(body["data"]["task_timeout_seconds"], 900)
+        self.assertEqual(body["data"]["max_concurrent_tasks"], 1)
+        self.assertEqual(body["data"]["max_queued_tasks"], 10)
+
+    async def test_queued_task_can_be_cancelled(self):
+        task_id, task = gateway.create_task_record("Python", 1)
+
+        response = await gateway.cancel_task(
+            task_id,
+            make_request(f"/api/v1/task/{task_id}/cancel"),
+        )
+        body = response_body(response)
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(body["data"]["status"], "cancelled")
+        self.assertEqual(task["status"], "cancelled")
+        self.assertTrue(task["is_done"])
+        self.assertEqual(task["error"]["type"], "TASK_CANCELLED")
+
+    async def test_task_queue_rejects_excess_submission(self):
+        for index in range(
+            gateway.MAX_CONCURRENT_TASKS + gateway.MAX_QUEUED_TASKS
+        ):
+            gateway.ACTIVE_TASKS[f"TASK_FULL_{index}"] = {
+                "status": "queued",
+                "is_done": False,
+            }
+
+        response = await gateway.submit_task(
+            TaskSubmitRequest(jd_text="Python", target_count=1),
+            BackgroundTasks(),
+            make_request("/api/v1/task/submit"),
+        )
+        body = response_body(response)
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(body["error"]["type"], "TASK_QUEUE_FULL")
+
+    async def test_controlled_worker_marks_total_timeout(self):
+        task_id, task = gateway.create_task_record("Python", 1)
+
+        async def slow_worker(*_args):
+            await asyncio.sleep(0.05)
+
+        with (
+            patch.object(gateway, "TASK_TIMEOUT_SECONDS", 0.01),
+            patch.object(gateway, "pipeline_worker", slow_worker),
+            patch.object(gateway.VRAMMonitor, "check_and_clean"),
+        ):
+            await gateway.run_pipeline_controlled(task_id, "Python", 1)
+
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["error"]["type"], "MODEL_TIMEOUT")
+        self.assertTrue(task["error"]["retryable"])
+
+    async def test_restart_marks_unfinished_task_and_batch_as_failed(self):
+        restored_tasks = {
+            "TASK_RUNNING": {
+                "status": "running",
+                "is_done": False,
+            }
+        }
+        restored_batches = {
+            "BATCH_RUNNING": {
+                "status": "queued",
+                "total": 2,
+                "succeeded": 0,
+                "failed": 0,
+                "errors": [],
+            }
+        }
+
+        with patch.object(
+            gateway,
+            "load_runtime_state",
+            return_value=(restored_tasks, restored_batches),
+        ):
+            gateway._restore_runtime_state()
+
+        task = gateway.ACTIVE_TASKS["TASK_RUNNING"]
+        batch = gateway.ACTIVE_BATCHES["BATCH_RUNNING"]
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task["is_done"])
+        self.assertEqual(task["error"]["type"], "TASK_INTERRUPTED")
+        self.assertTrue(task["error"]["retryable"])
+        self.assertEqual(batch["status"], "failed")
+        self.assertEqual(batch["failed"], 2)
+        self.assertEqual(
+            batch["errors"][-1]["reason"],
+            "SERVICE_RESTARTED",
+        )
+
+    async def test_unexpected_upload_batch_error_cleans_saved_file(self):
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = []
+        batch_id = "BATCH_CRASH"
+        gateway.ACTIVE_BATCHES[batch_id] = {
+            "status": "queued",
+            "total": 1,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "bypassed": 0,
+            "errors": [],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            resume_id = "RESUME_CRASH.pdf"
+            resume_path = os.path.join(temp_dir, resume_id)
+            with open(resume_path, "wb") as pdf_file:
+                pdf_file.write(b"%PDF-crash")
+            saved_upload = SimpleNamespace(
+                internal_filename=resume_id,
+                source_filename="crash.pdf",
+                path=resume_path,
+                sha256=hashlib.sha256(b"%PDF-crash").hexdigest(),
+            )
+            gateway.RESUME_SOURCE_FILENAMES[resume_id] = "crash.pdf"
+            gateway.RESUME_FILE_HASHES[resume_id] = saved_upload.sha256
+            gateway.PENDING_UPLOAD_HASHES[
+                saved_upload.sha256
+            ] = resume_id
+
+            with (
+                patch.object(
+                    gateway,
+                    "_process_upload_batch_sync",
+                    side_effect=RuntimeError("crash"),
+                ),
+                patch.object(gateway, "save_ocr_bypass_ids"),
+                patch.object(gateway, "save_source_filename_map"),
+                patch.object(gateway, "save_resume_hashes"),
+            ):
+                await gateway.process_upload_batch(
+                    batch_id,
+                    [saved_upload],
+                )
+
+            self.assertFalse(os.path.exists(resume_path))
+            self.assertNotIn(resume_id, gateway.RESUME_SOURCE_FILENAMES)
+            self.assertNotIn(resume_id, gateway.RESUME_FILE_HASHES)
+            self.assertNotIn(
+                saved_upload.sha256,
+                gateway.PENDING_UPLOAD_HASHES,
+            )
+            batch = gateway.ACTIVE_BATCHES[batch_id]
+            self.assertEqual(batch["status"], "failed")
+            self.assertEqual(batch["failed"], 1)
+            self.assertEqual(
+                batch["errors"][0]["reason"],
+                "BATCH_PROCESSING_FAILED",
+            )
 
     async def test_submit_returns_accepted_task_contract(self):
         response = await gateway.submit_task(
@@ -338,6 +502,135 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RESUME_SCAN.pdf", gateway.OCR_BYPASS_RESUME_IDS)
         save_bypass.assert_called_once()
         save_mapping.assert_called_once()
+
+    async def test_failed_indexing_removes_saved_pdf(self):
+        batch_id = "BATCH_FAILED"
+        gateway.ACTIVE_BATCHES[batch_id] = {
+            "status": "queued",
+            "total": 1,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "bypassed": 0,
+            "errors": [],
+        }
+        gateway.S1Engine.extractor = Mock()
+        gateway.S1Engine.extractor.extract_text.return_value = (
+            "valid resume text " * 3
+        )
+        gateway.S1Engine.vectorizer = Mock()
+        gateway.S1Engine.vectorizer.encode_resumes.side_effect = RuntimeError(
+            "synthetic failure"
+        )
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = []
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "RESUME_FAILED.pdf")
+            with open(path, "wb") as pdf_file:
+                pdf_file.write(b"%PDF-synthetic")
+            saved_upload = SimpleNamespace(
+                path=path,
+                internal_filename="RESUME_FAILED.pdf",
+                source_filename="failed.pdf",
+                sha256=hashlib.sha256(b"%PDF-synthetic").hexdigest(),
+            )
+            gateway.RESUME_SOURCE_FILENAMES[
+                saved_upload.internal_filename
+            ] = saved_upload.source_filename
+
+            with (
+                patch.object(gateway, "save_ocr_bypass_ids"),
+                patch.object(gateway, "save_source_filename_map"),
+                patch.object(gateway, "save_resume_hashes"),
+            ):
+                await gateway.process_upload_batch(
+                    batch_id,
+                    [saved_upload],
+                )
+
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(
+                gateway.ACTIVE_BATCHES[batch_id]["status"],
+                "failed",
+            )
+            self.assertEqual(
+                gateway.ACTIVE_BATCHES[batch_id]["failed"],
+                1,
+            )
+
+    async def test_duplicate_pdf_content_is_rejected_and_removed(self):
+        content = b"%PDF-same-content"
+        digest = hashlib.sha256(content).hexdigest()
+        gateway.RESUME_FILE_HASHES["RESUME_EXISTING.pdf"] = digest
+
+        class FakeUpload:
+            filename = "duplicate.pdf"
+            content_type = "application/pdf"
+
+            def __init__(self):
+                self.offset = 0
+
+            async def read(self, size=-1):
+                if size < 0:
+                    size = len(content) - self.offset
+                chunk = content[self.offset:self.offset + size]
+                self.offset += len(chunk)
+                return chunk
+
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(gateway, "RAW_RESUME_DIR", temp_dir),
+        ):
+            response = await gateway.upload_database(
+                make_request("/api/v1/database/upload"),
+                BackgroundTasks(),
+                [FakeUpload()],
+            )
+
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(
+                response_body(response)["error"]["details"][0]["reason"],
+                "DUPLICATE_CONTENT",
+            )
+            self.assertEqual(os.listdir(temp_dir), [])
+
+    async def test_delete_resume_removes_file_and_all_metadata(self):
+        resume_id = "RESUME_DELETE.pdf"
+        digest = hashlib.sha256(b"%PDF-delete").hexdigest()
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = [resume_id]
+        gateway.S1Engine.faiss_engine.remove_documents.return_value = 2
+        gateway.RESUME_SOURCE_FILENAMES[resume_id] = "candidate.pdf"
+        gateway.RESUME_FILE_HASHES[resume_id] = digest
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            resume_path = os.path.join(temp_dir, resume_id)
+            with open(resume_path, "wb") as pdf_file:
+                pdf_file.write(b"%PDF-delete")
+
+            with (
+                patch.object(gateway, "RAW_RESUME_DIR", temp_dir),
+                patch.object(gateway, "save_ocr_bypass_ids"),
+                patch.object(gateway, "save_source_filename_map"),
+                patch.object(gateway, "save_resume_hashes"),
+            ):
+                response = await gateway.delete_database_resume(
+                    resume_id,
+                    make_request(
+                        f"/api/v1/database/resume/{resume_id}"
+                    ),
+                )
+
+            body = response_body(response)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(body["data"]["removed_vectors"], 2)
+            self.assertFalse(os.path.exists(resume_path))
+            self.assertNotIn(resume_id, gateway.RESUME_SOURCE_FILENAMES)
+            self.assertNotIn(resume_id, gateway.RESUME_FILE_HASHES)
+            gateway.S1Engine.faiss_engine.remove_documents.assert_called_once_with(
+                [resume_id]
+            )
 
     async def test_ocr_bypass_candidate_enters_stage_two_without_faiss_result(self):
         gateway.S1Engine.vectorizer = Mock()

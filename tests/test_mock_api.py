@@ -44,9 +44,12 @@ class MockAPITestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("/api/v1/system/health", paths)
         self.assertIn("/api/v1/database/upload", paths)
+        self.assertIn("/api/v1/database/resumes", paths)
+        self.assertIn("/api/v1/database/resume/{resume_id}", paths)
         self.assertIn("/api/v1/task/submit", paths)
         self.assertIn("/api/v1/task/stream/{task_id}", paths)
         self.assertIn("/api/v1/task/retry/{task_id}", paths)
+        self.assertIn("/api/v1/task/{task_id}/cancel", paths)
 
     async def test_mock_task_runs_from_submit_to_result(self):
         submit_response = await submit_task(

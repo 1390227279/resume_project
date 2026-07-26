@@ -133,7 +133,20 @@ curl -X POST http://localhost:8000/api/v1/task/submit \
 
 # 3. 获取结果（替换 TASK_ID）
 curl http://localhost:8000/api/v1/task/result/TASK_ID
+
+# 可选：取消尚未结束的任务
+curl -X POST http://localhost:8000/api/v1/task/TASK_ID/cancel
+
+# 查看当前已入库简历
+curl http://localhost:8000/api/v1/database/resumes
+
+# 删除一份简历及其向量（替换 RESUME_ID）
+curl -X DELETE http://localhost:8000/api/v1/database/resume/RESUME_ID
 ```
+
+网关默认只允许 1 个模型任务运行、最多 10 个任务排队，并对单个任务设置
+15 分钟总超时。任务和入库批次状态会保存到本地，服务重启后未完成任务会被
+标记为可重试的中断状态。相同 PDF 内容会按 SHA256 拒绝重复入库。
 
 ## 📊 模型清单
 

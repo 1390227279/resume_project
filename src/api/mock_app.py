@@ -36,6 +36,14 @@ app = FastAPI(
 
 MOCK_TASKS: dict[str, dict[str, Any]] = {}
 MOCK_BATCHES: dict[str, dict[str, Any]] = {}
+MOCK_RESUMES: dict[str, dict[str, Any]] = {
+    "RESUME_MOCK_001.pdf": {
+        "resume_id": "RESUME_MOCK_001.pdf",
+        "source_filename": "mock-candidate.pdf",
+        "size_bytes": 1024,
+        "recall_mode": "faiss",
+    }
+}
 
 
 def _now() -> str:
@@ -159,7 +167,9 @@ async def get_system_capabilities(request: Request):
             "max_files_per_batch": 20,
             "target_count_min": 1,
             "target_count_max": 50,
-            "task_timeout_seconds": 0,
+            "task_timeout_seconds": 900,
+            "max_concurrent_tasks": 1,
+            "max_queued_tasks": 10,
         },
     )
 
@@ -225,6 +235,41 @@ async def get_batch_status(batch_id: str, request: Request):
             "BATCH_NOT_FOUND",
         )
     return api_response(request, 200, "操作成功", batch)
+
+
+@app.get("/api/v1/database/resumes")
+async def list_database_resumes(request: Request):
+    return api_response(
+        request,
+        200,
+        "操作成功",
+        {
+            "total": len(MOCK_RESUMES),
+            "resumes": list(MOCK_RESUMES.values()),
+        },
+    )
+
+
+@app.delete("/api/v1/database/resume/{resume_id}")
+async def delete_database_resume(resume_id: str, request: Request):
+    resume = MOCK_RESUMES.pop(resume_id, None)
+    if resume is None:
+        return error_response(
+            request,
+            404,
+            "简历不存在",
+            "RESUME_NOT_FOUND",
+        )
+    return api_response(
+        request,
+        200,
+        "简历已删除",
+        {
+            "resume_id": resume_id,
+            "source_filename": resume["source_filename"],
+            "removed_vectors": 1,
+        },
+    )
 
 
 @app.post("/api/v1/task/submit")
@@ -309,11 +354,11 @@ async def get_task_result(task_id: str, request: Request):
     task = MOCK_TASKS.get(task_id)
     if task is None:
         return error_response(request, 404, "任务不存在", "TASK_NOT_FOUND")
-    if task.get("status") == "failed":
+    if task.get("status") in {"failed", "cancelled"}:
         task_error = task.get("error") or {}
         return error_response(
             request,
-            503,
+            409 if task.get("status") == "cancelled" else 503,
             task_error.get("message", "任务失败"),
             task_error.get("type", "MODEL_SERVICE_UNAVAILABLE"),
             retryable=bool(task_error.get("retryable", False)),
@@ -346,9 +391,41 @@ async def get_task_status(task_id: str, request: Request):
         "progress": task["progress"],
         "msg": task["msg"],
     }
-    if task.get("status") == "failed":
+    if task.get("status") in {"failed", "cancelled"}:
         data["error"] = task.get("error")
     return api_response(request, 200, "操作成功", data)
+
+
+@app.post("/api/v1/task/{task_id}/cancel")
+async def cancel_task(task_id: str, request: Request):
+    task = MOCK_TASKS.get(task_id)
+    if task is None:
+        return error_response(request, 404, "任务不存在", "TASK_NOT_FOUND")
+    if task.get("is_done"):
+        return error_response(
+            request,
+            409,
+            "任务已经结束，无法取消",
+            "TASK_ALREADY_FINISHED",
+        )
+    task.update(
+        {
+            "status": "cancelled",
+            "is_done": True,
+            "msg": "任务已取消",
+            "error": {
+                "type": "TASK_CANCELLED",
+                "message": "任务已由用户取消",
+                "retryable": False,
+            },
+        }
+    )
+    return api_response(
+        request,
+        202,
+        "取消请求已接收",
+        {"task_id": task_id, "status": "cancelled"},
+    )
 
 
 @app.post("/api/v1/task/retry/{task_id}")

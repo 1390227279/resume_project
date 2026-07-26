@@ -286,7 +286,13 @@ python scripts/download_qwen.py     # 下载 Qwen 决策模型
 | `POST` | `/api/v1/task/submit` | 提交评估任务 |
 | `GET` | `/api/v1/task/stream/{task_id}` | SSE 流式获取进度 |
 | `GET` | `/api/v1/task/result/{task_id}` | 获取最终结果 |
+| `GET` | `/api/v1/task/{task_id}` | 获取任务状态 |
+| `POST` | `/api/v1/task/{task_id}/cancel` | 取消排队或运行中的任务 |
+| `POST` | `/api/v1/task/retry/{task_id}` | 重试允许重试的失败任务 |
 | `POST` | `/api/v1/database/upload` | 批量上传简历 PDF |
+| `GET` | `/api/v1/database/batch/{batch_id}` | 获取入库批次状态 |
+| `GET` | `/api/v1/database/resumes` | 列出已入库简历 |
+| `DELETE` | `/api/v1/database/resume/{resume_id}` | 删除 PDF、向量及关联元数据 |
 
 ### S2 视觉引擎 (8002)
 

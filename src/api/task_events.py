@@ -73,6 +73,20 @@ def build_terminal_event(
     task: Mapping[str, Any],
     event_id: int | None = None,
 ) -> str:
+    if task.get("status") == "cancelled":
+        payload = {
+            "task_id": task_id,
+            "status": "cancelled",
+            "stage": stage_name(task.get("stage", 0)),
+            "progress": task.get("progress", 0),
+            "error": task.get("error") or {
+                "type": "TASK_CANCELLED",
+                "message": "任务已取消",
+                "retryable": False,
+            },
+        }
+        return encode_sse_event("cancelled", payload, event_id=event_id)
+
     if task.get("status") == "failed":
         payload = {
             "task_id": task_id,

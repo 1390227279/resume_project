@@ -97,6 +97,27 @@ class TaskEventsTestCase(unittest.TestCase):
         self.assertEqual(payload["progress"], 45)
         self.assertEqual(payload["error"], error)
 
+    def test_cancelled_terminal_event_preserves_cancellation(self):
+        error = {
+            "type": "TASK_CANCELLED",
+            "message": "任务已由用户取消",
+            "retryable": False,
+        }
+        event = build_terminal_event(
+            "TASK_TEST",
+            {
+                "status": "cancelled",
+                "stage": 2,
+                "progress": 45,
+                "error": error,
+            },
+        )
+
+        self.assertTrue(event.startswith("event: cancelled\n"))
+        payload = event_payload(event)
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertEqual(payload["error"], error)
+
     def test_completed_terminal_event_is_success(self):
         summary = {
             "recalled_count": 2,

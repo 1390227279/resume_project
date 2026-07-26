@@ -63,6 +63,29 @@ class FAISSPersistenceTestCase(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "数量不一致"):
             engine.build_index(vectors, [])
 
+    def test_remove_document_rebuilds_index_without_target_vectors(self):
+        vectors = np.asarray(
+            [
+                [1.0, 0.0],
+                [0.9, 0.1],
+                [0.0, 1.0],
+            ],
+            dtype=np.float32,
+        )
+        engine = FAISSEngine(dimension=2, use_gpu=False)
+        engine.build_index(
+            vectors,
+            ["RESUME_A.pdf", "RESUME_A.pdf", "RESUME_B.pdf"],
+        )
+
+        removed = engine.remove_documents(["RESUME_A.pdf"])
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(engine.doc_ids, ["RESUME_B.pdf"])
+        self.assertEqual(engine.index.ntotal, 1)
+        result = engine.search(vectors[2:], top_k=1)
+        self.assertEqual(result[0]["resume_id"], "RESUME_B.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()

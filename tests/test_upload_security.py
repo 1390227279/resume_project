@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import hashlib
 from unittest.mock import patch
 from pathlib import Path
 
@@ -46,6 +47,10 @@ class UploadSecurityTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertRegex(saved.internal_filename, r"^RESUME_[0-9A-F]{32}\.pdf$")
             self.assertNotIn("candidate", saved.path)
             self.assertEqual(Path(saved.path).read_bytes(), b"%PDF-1.7\nsynthetic test")
+            self.assertEqual(
+                saved.sha256,
+                hashlib.sha256(b"%PDF-1.7\nsynthetic test").hexdigest(),
+            )
 
     async def test_path_traversal_filename_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp_dir:
