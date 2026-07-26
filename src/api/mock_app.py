@@ -36,6 +36,7 @@ app = FastAPI(
 
 MOCK_TASKS: dict[str, dict[str, Any]] = {}
 MOCK_BATCHES: dict[str, dict[str, Any]] = {}
+MOCK_SESSIONS: set[str] = set()
 MOCK_RESUMES: dict[str, dict[str, Any]] = {
     "RESUME_MOCK_001.pdf": {
         "resume_id": "RESUME_MOCK_001.pdf",
@@ -170,6 +171,62 @@ async def get_system_capabilities(request: Request):
             "task_timeout_seconds": 900,
             "max_concurrent_tasks": 1,
             "max_queued_tasks": 10,
+            "session_ttl_seconds": 1800,
+        },
+    )
+
+
+@app.post("/api/v1/session")
+async def create_browser_session(request: Request):
+    session_id = f"SESSION_{uuid.uuid4().hex.upper()}"
+    MOCK_SESSIONS.add(session_id)
+    return api_response(
+        request,
+        201,
+        "临时会话已创建",
+        {
+            "session_id": session_id,
+            "expires_in_seconds": 1800,
+        },
+    )
+
+
+@app.post("/api/v1/session/{session_id}/heartbeat")
+async def heartbeat_browser_session(session_id: str, request: Request):
+    if session_id not in MOCK_SESSIONS:
+        return error_response(
+            request,
+            404,
+            "临时会话不存在或已过期",
+            "SESSION_NOT_FOUND",
+        )
+    return api_response(
+        request,
+        200,
+        "会话已续期",
+        {
+            "session_id": session_id,
+            "expires_in_seconds": 1800,
+        },
+    )
+
+
+@app.post("/api/v1/session/{session_id}/release")
+async def release_browser_session(session_id: str, request: Request):
+    if session_id not in MOCK_SESSIONS:
+        return error_response(
+            request,
+            404,
+            "临时会话不存在或已过期",
+            "SESSION_NOT_FOUND",
+        )
+    return api_response(
+        request,
+        202,
+        "会话清理已登记",
+        {
+            "session_id": session_id,
+            "cleanup_after_seconds": 15,
         },
     )
 

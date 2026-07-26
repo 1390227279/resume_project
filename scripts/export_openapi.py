@@ -13,6 +13,9 @@ OUTPUT_PATH = PROJECT_ROOT / "artifacts" / "openapi.json"
 REQUIRED_PATHS = {
     "/api/v1/system/health",
     "/api/v1/system/capabilities",
+    "/api/v1/session",
+    "/api/v1/session/{session_id}/heartbeat",
+    "/api/v1/session/{session_id}/release",
     "/api/v1/database/upload",
     "/api/v1/database/batch/{batch_id}",
     "/api/v1/task/submit",

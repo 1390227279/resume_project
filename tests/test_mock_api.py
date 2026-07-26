@@ -43,6 +43,9 @@ class MockAPITestCase(unittest.IsolatedAsyncioTestCase):
         paths = app.openapi()["paths"]
 
         self.assertIn("/api/v1/system/health", paths)
+        self.assertIn("/api/v1/session", paths)
+        self.assertIn("/api/v1/session/{session_id}/heartbeat", paths)
+        self.assertIn("/api/v1/session/{session_id}/release", paths)
         self.assertIn("/api/v1/database/upload", paths)
         self.assertIn("/api/v1/database/resumes", paths)
         self.assertIn("/api/v1/database/resume/{resume_id}", paths)

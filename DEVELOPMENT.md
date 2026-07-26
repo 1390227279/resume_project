@@ -283,6 +283,9 @@ python scripts/download_qwen.py     # 下载 Qwen 决策模型
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| `POST` | `/api/v1/session` | 创建临时浏览器会话 |
+| `POST` | `/api/v1/session/{session_id}/heartbeat` | 续期并取消待清理状态 |
+| `POST` | `/api/v1/session/{session_id}/release` | 页面关闭时登记延迟清理 |
 | `POST` | `/api/v1/task/submit` | 提交评估任务 |
 | `GET` | `/api/v1/task/stream/{task_id}` | SSE 流式获取进度 |
 | `GET` | `/api/v1/task/result/{task_id}` | 获取最终结果 |
@@ -293,6 +296,11 @@ python scripts/download_qwen.py     # 下载 Qwen 决策模型
 | `GET` | `/api/v1/database/batch/{batch_id}` | 获取入库批次状态 |
 | `GET` | `/api/v1/database/resumes` | 列出已入库简历 |
 | `DELETE` | `/api/v1/database/resume/{resume_id}` | 删除 PDF、向量及关联元数据 |
+
+任务和数据库接口必须携带 `X-Resume-Session-ID`。SSE 因浏览器
+`EventSource` 无法设置自定义请求头，使用 `session_id` 查询参数。前端将
+会话 ID 保存于 `sessionStorage`：刷新继续使用，关闭标签页后由 release
+接口和 30 分钟无活动超时共同保证清理。
 
 ### S2 视觉引擎 (8002)
 

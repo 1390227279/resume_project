@@ -58,6 +58,11 @@ from src.api.runtime_state_store import (
     load_runtime_state,
     save_runtime_state,
 )
+from src.api.session_store import (
+    load_session_state,
+    save_session_state,
+    valid_session_id,
+)
 from src.api.system_status import collect_service_status
 from src.api.task_events import (
     build_heartbeat_event,
@@ -81,12 +86,16 @@ from src.stage1_recall.faiss_engine import FAISSEngine
 ACTIVE_TASKS: Dict[str, Dict[str, Any]] = {}
 ACTIVE_BATCHES: Dict[str, Dict[str, Any]] = {}
 ACTIVE_PIPELINE_TASKS: Dict[str, asyncio.Task] = {}
+ACTIVE_SESSIONS: Dict[str, Dict[str, Any]] = {}
 RESUME_SOURCE_FILENAMES: Dict[str, str] = {}
 OCR_BYPASS_RESUME_IDS: set[str] = set()
 RESUME_FILE_HASHES: Dict[str, str] = {}
-PENDING_UPLOAD_HASHES: Dict[str, str] = {}
+RESUME_SESSION_OWNERS: Dict[str, str] = {}
+PENDING_UPLOAD_HASHES: Dict[tuple[str, str], str] = {}
 S1_ENGINE_LOCK = asyncio.Lock()
 UPLOAD_STATE_LOCK = asyncio.Lock()
+SESSION_CLEANUP_TASK: asyncio.Task | None = None
+SESSION_HEADER = "X-Resume-Session-ID"
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
 FAISS_INDEX_PATH = os.path.join(VECTOR_DB_DIR, "faiss_index.bin")
@@ -94,6 +103,7 @@ SOURCE_FILENAME_MAP_PATH = os.path.join(VECTOR_DB_DIR, "source_filenames.json")
 OCR_BYPASS_PATH = os.path.join(VECTOR_DB_DIR, "ocr_bypass.json")
 RESUME_HASH_PATH = os.path.join(VECTOR_DB_DIR, "resume_hashes.json")
 RUNTIME_STATE_PATH = os.path.join(VECTOR_DB_DIR, "runtime_state.json")
+SESSION_STATE_PATH = os.path.join(VECTOR_DB_DIR, "session_state.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
@@ -108,6 +118,24 @@ MAX_QUEUED_TASKS = configured_non_negative_int(
 )
 MAX_PERSISTED_TASKS = max(
     configured_non_negative_int("RESUME_MAX_PERSISTED_TASKS", default=200),
+    1,
+)
+SESSION_TTL_SECONDS = max(
+    configured_non_negative_int("RESUME_SESSION_TTL_SECONDS", default=1800),
+    60,
+)
+SESSION_RELEASE_GRACE_SECONDS = max(
+    configured_non_negative_int(
+        "RESUME_SESSION_RELEASE_GRACE_SECONDS",
+        default=15,
+    ),
+    5,
+)
+SESSION_CLEANUP_INTERVAL_SECONDS = max(
+    configured_non_negative_int(
+        "RESUME_SESSION_CLEANUP_INTERVAL_SECONDS",
+        default=5,
+    ),
     1,
 )
 TASK_EXECUTION_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
@@ -198,6 +226,277 @@ def _restore_runtime_state() -> None:
         persist_runtime_state()
 
 
+def persist_session_state() -> None:
+    try:
+        save_session_state(
+            SESSION_STATE_PATH,
+            ACTIVE_SESSIONS,
+            RESUME_SESSION_OWNERS,
+        )
+    except Exception as error:
+        logger.error(
+            "[会话状态保存失败] "
+            f"error_type={type(error).__name__}"
+        )
+
+
+def _restore_session_state() -> None:
+    try:
+        sessions, resume_owners = load_session_state(SESSION_STATE_PATH)
+    except Exception as error:
+        logger.error(
+            "[会话状态恢复失败] "
+            f"error_type={type(error).__name__}"
+        )
+        return
+
+    now = time.time()
+    safe_sessions = {}
+    for session_id, session in sessions.items():
+        try:
+            created_at = float(session.get("created_at", now))
+            last_seen = float(session.get("last_seen", created_at))
+            cleanup_after_raw = session.get("cleanup_after")
+            cleanup_after = (
+                float(cleanup_after_raw)
+                if cleanup_after_raw is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            continue
+        safe_sessions[session_id] = {
+            "created_at": created_at,
+            "last_seen": last_seen,
+            "cleanup_after": cleanup_after,
+        }
+
+    ACTIVE_SESSIONS.clear()
+    ACTIVE_SESSIONS.update(safe_sessions)
+    RESUME_SESSION_OWNERS.clear()
+    RESUME_SESSION_OWNERS.update(
+        {
+            resume_id: session_id
+            for resume_id, session_id in resume_owners.items()
+            if session_id in safe_sessions
+        }
+    )
+
+
+def create_session_record() -> tuple[str, dict[str, Any]]:
+    session_id = f"SESSION_{uuid.uuid4().hex.upper()}"
+    now = time.time()
+    session = {
+        "created_at": now,
+        "last_seen": now,
+        "cleanup_after": None,
+    }
+    ACTIVE_SESSIONS[session_id] = session
+    persist_session_state()
+    return session_id, session
+
+
+def touch_session(session_id: str, *, persist: bool = False) -> bool:
+    session = ACTIVE_SESSIONS.get(session_id)
+    if session is None:
+        return False
+    cleanup_was_scheduled = session.get("cleanup_after") is not None
+    session["last_seen"] = time.time()
+    session["cleanup_after"] = None
+    if persist or cleanup_was_scheduled:
+        persist_session_state()
+    return True
+
+
+def active_session_id(request: Request) -> str | None:
+    session_id = (
+        request.headers.get(SESSION_HEADER)
+        or request.query_params.get("session_id")
+        or ""
+    ).strip()
+    if not valid_session_id(session_id):
+        return None
+    if not touch_session(session_id):
+        return None
+    return session_id
+
+
+def session_required_response(request: Request):
+    return error_response(
+        request=request,
+        status_code=401,
+        msg="当前页面会话不存在或已过期，请刷新页面",
+        error_type="SESSION_REQUIRED",
+        retryable=True,
+    )
+
+
+def session_owns_task(session_id: str, task: dict[str, Any] | None) -> bool:
+    return task is not None and task.get("session_id") == session_id
+
+
+def session_owns_batch(session_id: str, batch: dict[str, Any] | None) -> bool:
+    return batch is not None and batch.get("session_id") == session_id
+
+
+async def cleanup_session(session_id: str) -> bool:
+    session = ACTIVE_SESSIONS.get(session_id)
+    if session is None:
+        return True
+
+    has_active_batch = any(
+        batch.get("session_id") == session_id
+        and batch.get("status") in {"queued", "running"}
+        for batch in ACTIVE_BATCHES.values()
+    )
+    if has_active_batch:
+        session["cleanup_after"] = (
+            time.time() + SESSION_RELEASE_GRACE_SECONDS
+        )
+        return False
+
+    running_tasks = [
+        running_task
+        for task_id, running_task in ACTIVE_PIPELINE_TASKS.items()
+        if ACTIVE_TASKS.get(task_id, {}).get("session_id") == session_id
+    ]
+    for running_task in running_tasks:
+        running_task.cancel()
+    if running_tasks:
+        await asyncio.gather(*running_tasks, return_exceptions=True)
+
+    resume_ids = sorted(
+        resume_id
+        for resume_id, owner_id in RESUME_SESSION_OWNERS.items()
+        if owner_id == session_id
+    )
+    source_snapshot = {
+        resume_id: RESUME_SOURCE_FILENAMES.get(resume_id)
+        for resume_id in resume_ids
+    }
+    hash_snapshot = {
+        resume_id: RESUME_FILE_HASHES.get(resume_id)
+        for resume_id in resume_ids
+    }
+    bypass_snapshot = {
+        resume_id
+        for resume_id in resume_ids
+        if resume_id in OCR_BYPASS_RESUME_IDS
+    }
+
+    async with S1_ENGINE_LOCK:
+        try:
+            if hasattr(S1Engine.faiss_engine, "remove_documents"):
+                S1Engine.faiss_engine.remove_documents(resume_ids)
+            OCR_BYPASS_RESUME_IDS.difference_update(resume_ids)
+            for resume_id in resume_ids:
+                RESUME_SOURCE_FILENAMES.pop(resume_id, None)
+                RESUME_FILE_HASHES.pop(resume_id, None)
+
+            if hasattr(S1Engine.faiss_engine, "save_index"):
+                S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
+            save_ocr_bypass_ids(
+                OCR_BYPASS_PATH,
+                OCR_BYPASS_RESUME_IDS,
+            )
+            save_source_filename_map(
+                SOURCE_FILENAME_MAP_PATH,
+                RESUME_SOURCE_FILENAMES,
+                set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+                | OCR_BYPASS_RESUME_IDS,
+            )
+            save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+        except Exception as error:
+            logger.error(
+                f"[会话数据清理失败] session_id={session_id}, "
+                f"error_type={type(error).__name__}"
+            )
+            if os.path.isfile(FAISS_INDEX_PATH):
+                try:
+                    S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
+                except Exception:
+                    pass
+            OCR_BYPASS_RESUME_IDS.update(bypass_snapshot)
+            for resume_id, source_filename in source_snapshot.items():
+                if source_filename is not None:
+                    RESUME_SOURCE_FILENAMES[resume_id] = source_filename
+            for resume_id, digest in hash_snapshot.items():
+                if digest is not None:
+                    RESUME_FILE_HASHES[resume_id] = digest
+            session["cleanup_after"] = (
+                time.time() + SESSION_RELEASE_GRACE_SECONDS
+            )
+            return False
+
+        for resume_id in resume_ids:
+            resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
+            try:
+                os.remove(resume_path)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                logger.warning(
+                    f"[会话 PDF 清理失败] resume_id={resume_id}, "
+                    f"error_type={type(error).__name__}"
+                )
+            RESUME_SESSION_OWNERS.pop(resume_id, None)
+
+    for task_id in [
+        task_id
+        for task_id, task in ACTIVE_TASKS.items()
+        if task.get("session_id") == session_id
+    ]:
+        ACTIVE_TASKS.pop(task_id, None)
+        ACTIVE_PIPELINE_TASKS.pop(task_id, None)
+    for batch_id in [
+        batch_id
+        for batch_id, batch in ACTIVE_BATCHES.items()
+        if batch.get("session_id") == session_id
+    ]:
+        ACTIVE_BATCHES.pop(batch_id, None)
+    for pending_key in [
+        pending_key
+        for pending_key in PENDING_UPLOAD_HASHES
+        if pending_key[0] == session_id
+    ]:
+        PENDING_UPLOAD_HASHES.pop(pending_key, None)
+    ACTIVE_SESSIONS.pop(session_id, None)
+    persist_runtime_state()
+    persist_session_state()
+    logger.info(f"[会话数据已清理] session_id={session_id}")
+    return True
+
+
+async def session_cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(SESSION_CLEANUP_INTERVAL_SECONDS)
+        now = time.time()
+        expired_session_ids = [
+            session_id
+            for session_id, session in list(ACTIVE_SESSIONS.items())
+            if (
+                (
+                    session.get("cleanup_after") is not None
+                    and float(session["cleanup_after"]) <= now
+                )
+                or now - float(session.get("last_seen", now))
+                >= SESSION_TTL_SECONDS
+            )
+        ]
+        for session_id in expired_session_ids:
+            try:
+                await cleanup_session(session_id)
+            except Exception as error:
+                logger.error(
+                    f"[会话清理循环异常] session_id={session_id}, "
+                    f"error_type={type(error).__name__}"
+                )
+                session = ACTIVE_SESSIONS.get(session_id)
+                if session is not None:
+                    session["cleanup_after"] = (
+                        time.time() + SESSION_RELEASE_GRACE_SECONDS
+                    )
+
+
 def _reconcile_resume_hashes(allowed_resume_ids: set[str]) -> None:
     try:
         restored_hashes = load_resume_hashes(
@@ -233,7 +532,9 @@ def _reconcile_resume_hashes(allowed_resume_ids: set[str]) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global SESSION_CLEANUP_TASK
     _restore_runtime_state()
+    _restore_session_state()
     logger.info("🚀 [主网关] 正在装载 Stage 1 算力防火墙...")
     S1Engine.extractor = PDFExtractor()
     S1Engine.vectorizer = ResumeVectorizer()
@@ -289,11 +590,33 @@ async def lifespan(app: FastAPI):
             f"error_type={type(error).__name__}"
         )
 
+    restored_owners = dict(RESUME_SESSION_OWNERS)
+    RESUME_SESSION_OWNERS.clear()
+    RESUME_SESSION_OWNERS.update(
+        {
+            resume_id: session_id
+            for resume_id, session_id in restored_owners.items()
+            if (
+                resume_id in allowed_resume_ids
+                and session_id in ACTIVE_SESSIONS
+            )
+        }
+    )
+    persist_session_state()
+
     logger.info(
         "✅ [主网关] 引擎就绪！"
         f" OCR旁路简历数量={len(OCR_BYPASS_RESUME_IDS)}"
     )
+    SESSION_CLEANUP_TASK = asyncio.create_task(session_cleanup_loop())
     yield
+    if SESSION_CLEANUP_TASK is not None:
+        SESSION_CLEANUP_TASK.cancel()
+        await asyncio.gather(
+            SESSION_CLEANUP_TASK,
+            return_exceptions=True,
+        )
+        SESSION_CLEANUP_TASK = None
     running_tasks = list(ACTIVE_PIPELINE_TASKS.values())
     for running_task in running_tasks:
         running_task.cancel()
@@ -389,6 +712,69 @@ async def get_system_capabilities(request: Request):
             "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
             "max_queued_tasks": MAX_QUEUED_TASKS,
             "ocr_page_mode": OCR_PAGE_MODE,
+            "session_ttl_seconds": SESSION_TTL_SECONDS,
+        },
+    )
+
+
+@app.post("/api/v1/session")
+async def create_browser_session(request: Request):
+    session_id, _ = create_session_record()
+    return api_response(
+        request=request,
+        status_code=201,
+        msg="临时会话已创建",
+        data={
+            "session_id": session_id,
+            "expires_in_seconds": SESSION_TTL_SECONDS,
+        },
+    )
+
+
+@app.post("/api/v1/session/{session_id}/heartbeat")
+async def heartbeat_browser_session(session_id: str, request: Request):
+    if not valid_session_id(session_id) or not touch_session(
+        session_id,
+        persist=True,
+    ):
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="临时会话不存在或已过期",
+            error_type="SESSION_NOT_FOUND",
+        )
+    return api_response(
+        request=request,
+        status_code=200,
+        msg="会话已续期",
+        data={
+            "session_id": session_id,
+            "expires_in_seconds": SESSION_TTL_SECONDS,
+        },
+    )
+
+
+@app.post("/api/v1/session/{session_id}/release")
+async def release_browser_session(session_id: str, request: Request):
+    session = ACTIVE_SESSIONS.get(session_id)
+    if not valid_session_id(session_id) or session is None:
+        return error_response(
+            request=request,
+            status_code=404,
+            msg="临时会话不存在或已过期",
+            error_type="SESSION_NOT_FOUND",
+        )
+    session["cleanup_after"] = (
+        time.time() + SESSION_RELEASE_GRACE_SECONDS
+    )
+    persist_session_state()
+    return api_response(
+        request=request,
+        status_code=202,
+        msg="会话清理已登记",
+        data={
+            "session_id": session_id,
+            "cleanup_after_seconds": SESSION_RELEASE_GRACE_SECONDS,
         },
     )
 
@@ -497,6 +883,7 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
 
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
+    session_id = str(task.get("session_id") or "")
     top_candidates = []
     update_task_record(task_id, status="running")
     
@@ -509,8 +896,17 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             msg="FAISS 向量检索中...",
         )
         async with S1_ENGINE_LOCK:
-            indexed_resume_ids = set(
+            all_indexed_resume_ids = set(
                 getattr(S1Engine.faiss_engine, "doc_ids", [])
+            )
+            indexed_resume_ids = (
+                {
+                    resume_id
+                    for resume_id in all_indexed_resume_ids
+                    if RESUME_SESSION_OWNERS.get(resume_id) == session_id
+                }
+                if session_id
+                else all_indexed_resume_ids
             )
             if indexed_resume_ids:
                 jd_tensor = S1Engine.vectorizer.encode([jd_text])
@@ -521,14 +917,39 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 )
                 search_results = S1Engine.faiss_engine.search(
                     jd_vector_np,
-                    top_k=target_count,
+                    top_k=max(
+                        target_count,
+                        len(
+                            getattr(
+                                S1Engine.faiss_engine,
+                                "doc_ids",
+                                [],
+                            )
+                        ),
+                    ),
                 )
+                if session_id:
+                    search_results = [
+                        result
+                        for result in search_results
+                        if RESUME_SESSION_OWNERS.get(
+                            result.get("resume_id", "")
+                        )
+                        == session_id
+                    ][:target_count]
             else:
                 search_results = []
             bypass_filenames = sorted(
                 resume_id
                 for resume_id in OCR_BYPASS_RESUME_IDS
-                if os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))
+                if (
+                    os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))
+                    and (
+                        not session_id
+                        or RESUME_SESSION_OWNERS.get(resume_id)
+                        == session_id
+                    )
+                )
             )
 
         recalled_filenames = [res["resume_id"] for res in search_results]
@@ -825,6 +1246,7 @@ def create_task_record(
     jd_text: str,
     target_count: int,
     retry_of: str | None = None,
+    session_id: str = "",
 ) -> tuple[str, dict[str, Any]]:
     task_id = f"TASK_{uuid.uuid4().hex[:8].upper()}"
     created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -838,6 +1260,7 @@ def create_task_record(
         "error": None,
         "created_at": created_at,
         "retry_of": retry_of,
+        "session_id": session_id,
         "event_sequence": 0,
         "request": {
             "jd_text": jd_text,
@@ -854,6 +1277,9 @@ async def submit_task(
     background_tasks: BackgroundTasks,
     request: Request,
 ):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     if task_capacity_reached():
         return error_response(
             request=request,
@@ -862,7 +1288,11 @@ async def submit_task(
             error_type="TASK_QUEUE_FULL",
             retryable=True,
         )
-    task_id, task = create_task_record(req.jd_text, req.target_count)
+    task_id, task = create_task_record(
+        req.jd_text,
+        req.target_count,
+        session_id=session_id,
+    )
     background_tasks.add_task(
         run_pipeline_controlled,
         task_id,
@@ -887,8 +1317,11 @@ async def retry_task(
     background_tasks: BackgroundTasks,
     request: Request,
 ):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     source_task = ACTIVE_TASKS.get(task_id)
-    if source_task is None:
+    if not session_owns_task(session_id, source_task):
         return error_response(
             request=request,
             status_code=404,
@@ -928,6 +1361,7 @@ async def retry_task(
         jd_text,
         target_count,
         retry_of=task_id,
+        session_id=session_id,
     )
     background_tasks.add_task(
         run_pipeline_controlled,
@@ -950,8 +1384,11 @@ async def retry_task(
 
 @app.post("/api/v1/task/{task_id}/cancel")
 async def cancel_task(task_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     task = ACTIVE_TASKS.get(task_id)
-    if task is None:
+    if not session_owns_task(session_id, task):
         return error_response(
             request=request,
             status_code=404,
@@ -994,7 +1431,11 @@ async def cancel_task(task_id: str, request: Request):
 
 @app.get("/api/v1/task/stream/{task_id}")
 async def stream_task_progress(task_id: str, request: Request):
-    if task_id not in ACTIVE_TASKS:
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
+    task = ACTIVE_TASKS.get(task_id)
+    if not session_owns_task(session_id, task):
         raise HTTPException(status_code=404, detail="任务不存在")
 
     async def event_generator():
@@ -1052,8 +1493,11 @@ async def stream_task_progress(task_id: str, request: Request):
 
 @app.get("/api/v1/task/result/{task_id}")
 async def get_task_result(task_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     task = ACTIVE_TASKS.get(task_id)
-    if task is None:
+    if not session_owns_task(session_id, task):
         return error_response(
             request=request,
             status_code=404,
@@ -1100,8 +1544,11 @@ async def get_task_result(task_id: str, request: Request):
 
 @app.get("/api/v1/task/{task_id}")
 async def get_task_status(task_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     task = ACTIVE_TASKS.get(task_id)
-    if task is None:
+    if not session_owns_task(session_id, task):
         return error_response(
             request=request,
             status_code=404,
@@ -1238,6 +1685,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
                 allowed_resume_ids,
             )
             save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+            persist_session_state()
     except Exception as error:
         logger.error(
             f"❌ [入库元数据保存失败] batch_id={batch_id}, "
@@ -1253,6 +1701,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
         for resume_id in rollback_ids:
             RESUME_SOURCE_FILENAMES.pop(resume_id, None)
             RESUME_FILE_HASHES.pop(resume_id, None)
+            RESUME_SESSION_OWNERS.pop(resume_id, None)
         failed_uploads.extend(successful_uploads)
         errors.extend(
             {
@@ -1273,6 +1722,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
                 | OCR_BYPASS_RESUME_IDS,
             )
             save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+            persist_session_state()
         except Exception as rollback_error:
             logger.error(
                 f"❌ [入库回滚保存失败] batch_id={batch_id}, "
@@ -1288,6 +1738,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
         OCR_BYPASS_RESUME_IDS.discard(resume_id)
         RESUME_SOURCE_FILENAMES.pop(resume_id, None)
         RESUME_FILE_HASHES.pop(resume_id, None)
+        RESUME_SESSION_OWNERS.pop(resume_id, None)
         try:
             os.remove(saved_upload.path)
         except FileNotFoundError:
@@ -1315,6 +1766,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
         }
     )
     persist_runtime_state()
+    persist_session_state()
 
 
 def _cleanup_unexpected_upload_batch(
@@ -1332,6 +1784,7 @@ def _cleanup_unexpected_upload_batch(
         for resume_id in resume_ids:
             RESUME_SOURCE_FILENAMES.pop(resume_id, None)
             RESUME_FILE_HASHES.pop(resume_id, None)
+            RESUME_SESSION_OWNERS.pop(resume_id, None)
 
         save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
         if hasattr(S1Engine.faiss_engine, "save_index"):
@@ -1343,6 +1796,7 @@ def _cleanup_unexpected_upload_batch(
             | OCR_BYPASS_RESUME_IDS,
         )
         save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+        persist_session_state()
     except Exception as cleanup_error:
         logger.error(
             f"❌ [异常批次元数据清理失败] batch_id={batch_id}, "
@@ -1401,19 +1855,25 @@ async def process_upload_batch(batch_id: str, saved_uploads: list[Any]):
                 saved_uploads,
             )
     finally:
+        batch = ACTIVE_BATCHES.get(batch_id, {})
+        session_id = str(batch.get("session_id") or "")
         async with UPLOAD_STATE_LOCK:
             for saved_upload in saved_uploads:
                 digest = getattr(saved_upload, "sha256", "")
-                if PENDING_UPLOAD_HASHES.get(digest) == (
+                pending_key = (session_id, digest)
+                if PENDING_UPLOAD_HASHES.get(pending_key) == (
                     saved_upload.internal_filename
                 ):
-                    PENDING_UPLOAD_HASHES.pop(digest, None)
+                    PENDING_UPLOAD_HASHES.pop(pending_key, None)
 
 
 @app.get("/api/v1/database/batch/{batch_id}")
 async def get_batch_status(batch_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     batch = ACTIVE_BATCHES.get(batch_id)
-    if batch is None:
+    if not session_owns_batch(session_id, batch):
         return error_response(
             request=request,
             status_code=404,
@@ -1439,10 +1899,17 @@ async def get_batch_status(batch_id: str, request: Request):
 
 @app.get("/api/v1/database/resumes")
 async def list_database_resumes(request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     async with S1_ENGINE_LOCK:
         resume_ids = sorted(
-            set(getattr(S1Engine.faiss_engine, "doc_ids", []))
-            | OCR_BYPASS_RESUME_IDS
+            resume_id
+            for resume_id in (
+                set(getattr(S1Engine.faiss_engine, "doc_ids", []))
+                | OCR_BYPASS_RESUME_IDS
+            )
+            if RESUME_SESSION_OWNERS.get(resume_id) == session_id
         )
         resumes = []
         for resume_id in resume_ids:
@@ -1477,6 +1944,9 @@ async def list_database_resumes(request: Request):
 
 @app.delete("/api/v1/database/resume/{resume_id}")
 async def delete_database_resume(resume_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     if (
         os.path.basename(resume_id) != resume_id
         or not resume_id.startswith("RESUME_")
@@ -1489,10 +1959,12 @@ async def delete_database_resume(resume_id: str, request: Request):
             error_type="VALIDATION_ERROR",
         )
     if any(
-        task.get("status") in {"queued", "running"}
+        task.get("session_id") == session_id
+        and task.get("status") in {"queued", "running"}
         for task in ACTIVE_TASKS.values()
     ) or any(
-        batch.get("status") in {"queued", "running"}
+        batch.get("session_id") == session_id
+        and batch.get("status") in {"queued", "running"}
         for batch in ACTIVE_BATCHES.values()
     ):
         return error_response(
@@ -1506,10 +1978,13 @@ async def delete_database_resume(resume_id: str, request: Request):
         indexed_ids = set(getattr(S1Engine.faiss_engine, "doc_ids", []))
         resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
         exists = (
-            resume_id in indexed_ids
-            or resume_id in OCR_BYPASS_RESUME_IDS
-            or resume_id in RESUME_FILE_HASHES
-            or os.path.isfile(resume_path)
+            RESUME_SESSION_OWNERS.get(resume_id) == session_id
+            and (
+                resume_id in indexed_ids
+                or resume_id in OCR_BYPASS_RESUME_IDS
+                or resume_id in RESUME_FILE_HASHES
+                or os.path.isfile(resume_path)
+            )
         )
         if not exists:
             return error_response(
@@ -1540,6 +2015,7 @@ async def delete_database_resume(resume_id: str, request: Request):
             OCR_BYPASS_RESUME_IDS.discard(resume_id)
             RESUME_SOURCE_FILENAMES.pop(resume_id, None)
             RESUME_FILE_HASHES.pop(resume_id, None)
+            RESUME_SESSION_OWNERS.pop(resume_id, None)
 
             allowed_resume_ids = set(
                 getattr(S1Engine.faiss_engine, "doc_ids", [])
@@ -1551,6 +2027,7 @@ async def delete_database_resume(resume_id: str, request: Request):
                 allowed_resume_ids,
             )
             save_resume_hashes(RESUME_HASH_PATH, RESUME_FILE_HASHES)
+            persist_session_state()
             if hasattr(S1Engine.faiss_engine, "save_index"):
                 S1Engine.faiss_engine.save_index(FAISS_INDEX_PATH)
         except Exception as error:
@@ -1571,6 +2048,7 @@ async def delete_database_resume(resume_id: str, request: Request):
                 RESUME_SOURCE_FILENAMES[resume_id] = source_filename
             if previous_digest is not None:
                 RESUME_FILE_HASHES[resume_id] = previous_digest
+            RESUME_SESSION_OWNERS[resume_id] = session_id
             try:
                 save_ocr_bypass_ids(
                     OCR_BYPASS_PATH,
@@ -1586,6 +2064,7 @@ async def delete_database_resume(resume_id: str, request: Request):
                     RESUME_HASH_PATH,
                     RESUME_FILE_HASHES,
                 )
+                persist_session_state()
             except Exception as rollback_error:
                 logger.error(
                     "[简历删除回滚保存失败] "
@@ -1624,6 +2103,9 @@ async def upload_database(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
 ):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
     logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始安全落盘...")
     saved_uploads = []
     rejected = []
@@ -1649,12 +2131,17 @@ async def upload_database(
                     (
                         resume_id
                         for resume_id, digest in RESUME_FILE_HASHES.items()
-                        if digest == saved_upload.sha256
+                        if (
+                            digest == saved_upload.sha256
+                            and RESUME_SESSION_OWNERS.get(resume_id)
+                            == session_id
+                        )
                     ),
                     None,
                 )
+                pending_key = (session_id, saved_upload.sha256)
                 pending_resume_id = PENDING_UPLOAD_HASHES.get(
-                    saved_upload.sha256
+                    pending_key
                 )
                 if existing_resume_id or pending_resume_id:
                     try:
@@ -1662,13 +2149,16 @@ async def upload_database(
                     except FileNotFoundError:
                         pass
                     raise UploadValidationError("DUPLICATE_CONTENT")
-                PENDING_UPLOAD_HASHES[
-                    saved_upload.sha256
-                ] = saved_upload.internal_filename
+                PENDING_UPLOAD_HASHES[pending_key] = (
+                    saved_upload.internal_filename
+                )
             seen_filenames.add(normalized_filename)
             RESUME_SOURCE_FILENAMES[
                 saved_upload.internal_filename
             ] = saved_upload.source_filename
+            RESUME_SESSION_OWNERS[
+                saved_upload.internal_filename
+            ] = session_id
             saved_uploads.append(saved_upload)
         except UploadValidationError as e:
             rejected.append({"filename": display_filename, "reason": e.reason})
@@ -1691,8 +2181,10 @@ async def upload_database(
         "failed": 0,
         "bypassed": 0,
         "errors": [],
+        "session_id": session_id,
     }
     persist_runtime_state()
+    persist_session_state()
     background_tasks.add_task(process_upload_batch, batch_id, saved_uploads)
     return api_response(
         request=request,

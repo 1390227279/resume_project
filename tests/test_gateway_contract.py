@@ -15,6 +15,9 @@ from fastapi import BackgroundTasks, Request
 from src.api.schemas import TaskSubmitRequest
 
 
+TEST_SESSION_ID = f"SESSION_{'A' * 32}"
+
+
 def fake_module(name: str, **attributes):
     module = types.ModuleType(name)
     for attribute, value in attributes.items():
@@ -64,13 +67,18 @@ with patch.dict(sys.modules, gateway_dependencies):
     gateway = importlib.import_module("src.api.main")
 
 
-def make_request(path: str) -> Request:
+def make_request(path: str, session_id: str = TEST_SESSION_ID) -> Request:
+    headers = (
+        [(b"x-resume-session-id", session_id.encode("ascii"))]
+        if session_id
+        else []
+    )
     return Request(
         {
             "type": "http",
             "method": "GET",
             "path": path,
-            "headers": [],
+            "headers": headers,
             "query_string": b"",
             "scheme": "http",
             "server": ("testserver", 80),
@@ -137,12 +145,25 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.persist_patcher.start()
         self.addCleanup(self.persist_patcher.stop)
+        self.persist_session_patcher = patch.object(
+            gateway,
+            "persist_session_state",
+        )
+        self.persist_session_patcher.start()
+        self.addCleanup(self.persist_session_patcher.stop)
         gateway.ACTIVE_TASKS.clear()
         gateway.ACTIVE_BATCHES.clear()
         gateway.ACTIVE_PIPELINE_TASKS.clear()
+        gateway.ACTIVE_SESSIONS.clear()
+        gateway.ACTIVE_SESSIONS[TEST_SESSION_ID] = {
+            "created_at": 1.0,
+            "last_seen": 1.0,
+            "cleanup_after": None,
+        }
         gateway.RESUME_SOURCE_FILENAMES.clear()
         gateway.OCR_BYPASS_RESUME_IDS.clear()
         gateway.RESUME_FILE_HASHES.clear()
+        gateway.RESUME_SESSION_OWNERS.clear()
         gateway.PENDING_UPLOAD_HASHES.clear()
 
     def prepare_pipeline(self, resume_ids: list[str]):
@@ -152,6 +173,12 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.S1Engine.vectorizer.encode.return_value = tensor
         gateway.S1Engine.faiss_engine = Mock()
         gateway.S1Engine.faiss_engine.doc_ids = list(resume_ids)
+        gateway.RESUME_SESSION_OWNERS.update(
+            {
+                resume_id: TEST_SESSION_ID
+                for resume_id in resume_ids
+            }
+        )
         gateway.S1Engine.faiss_engine.search.return_value = [
             {"resume_id": resume_id, "score": 1.0}
             for resume_id in resume_ids
@@ -169,9 +196,127 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["data"]["task_timeout_seconds"], 900)
         self.assertEqual(body["data"]["max_concurrent_tasks"], 1)
         self.assertEqual(body["data"]["max_queued_tasks"], 10)
+        self.assertEqual(body["data"]["session_ttl_seconds"], 1800)
+
+    async def test_session_release_is_cancelled_by_heartbeat(self):
+        response = await gateway.release_browser_session(
+            TEST_SESSION_ID,
+            make_request(f"/api/v1/session/{TEST_SESSION_ID}/release"),
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertIsNotNone(
+            gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["cleanup_after"]
+        )
+
+        response = await gateway.heartbeat_browser_session(
+            TEST_SESSION_ID,
+            make_request(f"/api/v1/session/{TEST_SESSION_ID}/heartbeat"),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(
+            gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["cleanup_after"]
+        )
+
+    async def test_task_is_hidden_from_another_session(self):
+        other_session_id = f"SESSION_{'B' * 32}"
+        gateway.ACTIVE_SESSIONS[other_session_id] = {
+            "created_at": 1.0,
+            "last_seen": 1.0,
+            "cleanup_after": None,
+        }
+        task_id, _ = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
+
+        response = await gateway.get_task_status(
+            task_id,
+            make_request(
+                f"/api/v1/task/{task_id}",
+                session_id=other_session_id,
+            ),
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response_body(response)["error"]["type"],
+            "TASK_NOT_FOUND",
+        )
+
+    async def test_session_cleanup_removes_owned_data_only(self):
+        other_session_id = f"SESSION_{'B' * 32}"
+        gateway.ACTIVE_SESSIONS[other_session_id] = {
+            "created_at": 1.0,
+            "last_seen": 1.0,
+            "cleanup_after": None,
+        }
+        owned_resume = "RESUME_OWNED.pdf"
+        other_resume = "RESUME_OTHER.pdf"
+        gateway.S1Engine.faiss_engine = Mock()
+        gateway.S1Engine.faiss_engine.doc_ids = [
+            owned_resume,
+            other_resume,
+        ]
+        gateway.RESUME_SESSION_OWNERS.update(
+            {
+                owned_resume: TEST_SESSION_ID,
+                other_resume: other_session_id,
+            }
+        )
+        gateway.RESUME_SOURCE_FILENAMES.update(
+            {
+                owned_resume: "owned.pdf",
+                other_resume: "other.pdf",
+            }
+        )
+        gateway.RESUME_FILE_HASHES.update(
+            {
+                owned_resume: "a" * 64,
+                other_resume: "b" * 64,
+            }
+        )
+        task_id, _ = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            owned_path = os.path.join(temp_dir, owned_resume)
+            other_path = os.path.join(temp_dir, other_resume)
+            for path in (owned_path, other_path):
+                with open(path, "wb") as pdf_file:
+                    pdf_file.write(b"%PDF-test")
+            with (
+                patch.object(gateway, "RAW_RESUME_DIR", temp_dir),
+                patch.object(gateway, "save_ocr_bypass_ids"),
+                patch.object(gateway, "save_source_filename_map"),
+                patch.object(gateway, "save_resume_hashes"),
+            ):
+                cleaned = await gateway.cleanup_session(TEST_SESSION_ID)
+
+            self.assertTrue(cleaned)
+            self.assertFalse(os.path.exists(owned_path))
+            self.assertTrue(os.path.exists(other_path))
+            self.assertNotIn(TEST_SESSION_ID, gateway.ACTIVE_SESSIONS)
+            self.assertIn(other_session_id, gateway.ACTIVE_SESSIONS)
+            self.assertNotIn(task_id, gateway.ACTIVE_TASKS)
+            self.assertNotIn(owned_resume, gateway.RESUME_SESSION_OWNERS)
+            self.assertEqual(
+                gateway.RESUME_SESSION_OWNERS[other_resume],
+                other_session_id,
+            )
+            gateway.S1Engine.faiss_engine.remove_documents.assert_called_once_with(
+                [owned_resume]
+            )
 
     async def test_queued_task_can_be_cancelled(self):
-        task_id, task = gateway.create_task_record("Python", 1)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
 
         response = await gateway.cancel_task(
             task_id,
@@ -192,6 +337,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             gateway.ACTIVE_TASKS[f"TASK_FULL_{index}"] = {
                 "status": "queued",
                 "is_done": False,
+                "session_id": TEST_SESSION_ID,
             }
 
         response = await gateway.submit_task(
@@ -205,7 +351,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["error"]["type"], "TASK_QUEUE_FULL")
 
     async def test_controlled_worker_marks_total_timeout(self):
-        task_id, task = gateway.create_task_record("Python", 1)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
 
         async def slow_worker(*_args):
             await asyncio.sleep(0.05)
@@ -264,6 +414,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         batch_id = "BATCH_CRASH"
         gateway.ACTIVE_BATCHES[batch_id] = {
             "status": "queued",
+            "session_id": TEST_SESSION_ID,
             "total": 1,
             "processed": 0,
             "succeeded": 0,
@@ -286,7 +437,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             gateway.RESUME_SOURCE_FILENAMES[resume_id] = "crash.pdf"
             gateway.RESUME_FILE_HASHES[resume_id] = saved_upload.sha256
             gateway.PENDING_UPLOAD_HASHES[
-                saved_upload.sha256
+                (TEST_SESSION_ID, saved_upload.sha256)
             ] = resume_id
 
             with (
@@ -308,7 +459,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(resume_id, gateway.RESUME_SOURCE_FILENAMES)
             self.assertNotIn(resume_id, gateway.RESUME_FILE_HASHES)
             self.assertNotIn(
-                saved_upload.sha256,
+                (TEST_SESSION_ID, saved_upload.sha256),
                 gateway.PENDING_UPLOAD_HASHES,
             )
             batch = gateway.ACTIVE_BATCHES[batch_id]
@@ -336,6 +487,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_task_status_uses_standard_response(self):
         gateway.ACTIVE_TASKS["TASK_TEST"] = {
             "status": "running",
+            "session_id": TEST_SESSION_ID,
             "stage": 2,
             "progress": 45,
             "msg": "OCR",
@@ -354,6 +506,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_sse_has_streaming_headers_and_stops_after_disconnect(self):
         gateway.ACTIVE_TASKS["TASK_TEST"] = {
             "status": "running",
+            "session_id": TEST_SESSION_ID,
             "stage": 1,
             "progress": 10,
             "msg": "recall",
@@ -372,7 +525,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, [])
 
     async def test_retry_creates_new_task_id(self):
-        source_id, source_task = gateway.create_task_record("Python", 1)
+        source_id, source_task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
         source_task.update(
             {
                 "status": "failed",
@@ -400,7 +557,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gateway.ACTIVE_TASKS[new_task_id]["retry_of"], source_id)
 
     async def test_non_retryable_task_is_rejected(self):
-        source_id, source_task = gateway.create_task_record("Python", 1)
+        source_id, source_task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
         source_task.update(
             {
                 "status": "failed",
@@ -426,6 +587,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         batch_id = "BATCH_TEST"
         gateway.ACTIVE_BATCHES[batch_id] = {
             "status": "queued",
+            "session_id": TEST_SESSION_ID,
             "total": 1,
             "processed": 0,
             "succeeded": 0,
@@ -470,6 +632,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         batch_id = "BATCH_SCAN"
         gateway.ACTIVE_BATCHES[batch_id] = {
             "status": "queued",
+            "session_id": TEST_SESSION_ID,
             "total": 1,
             "processed": 0,
             "succeeded": 0,
@@ -507,6 +670,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         batch_id = "BATCH_FAILED"
         gateway.ACTIVE_BATCHES[batch_id] = {
             "status": "queued",
+            "session_id": TEST_SESSION_ID,
             "total": 1,
             "processed": 0,
             "succeeded": 0,
@@ -563,6 +727,9 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         content = b"%PDF-same-content"
         digest = hashlib.sha256(content).hexdigest()
         gateway.RESUME_FILE_HASHES["RESUME_EXISTING.pdf"] = digest
+        gateway.RESUME_SESSION_OWNERS[
+            "RESUME_EXISTING.pdf"
+        ] = TEST_SESSION_ID
 
         class FakeUpload:
             filename = "duplicate.pdf"
@@ -603,6 +770,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.S1Engine.faiss_engine.remove_documents.return_value = 2
         gateway.RESUME_SOURCE_FILENAMES[resume_id] = "candidate.pdf"
         gateway.RESUME_FILE_HASHES[resume_id] = digest
+        gateway.RESUME_SESSION_OWNERS[resume_id] = TEST_SESSION_ID
 
         with tempfile.TemporaryDirectory() as temp_dir:
             resume_path = os.path.join(temp_dir, resume_id)
@@ -638,13 +806,20 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.S1Engine.faiss_engine.doc_ids = []
         gateway.OCR_BYPASS_RESUME_IDS.add("RESUME_SCAN.pdf")
         gateway.RESUME_SOURCE_FILENAMES["RESUME_SCAN.pdf"] = "scan.pdf"
+        gateway.RESUME_SESSION_OWNERS[
+            "RESUME_SCAN.pdf"
+        ] = TEST_SESSION_ID
         gateway.AIModelClient.call_decision_service = AsyncMock(
             return_value={
                 "parsed_resume": parsed_resume(),
                 "ai_evaluation": ai_evaluation(),
             }
         )
-        task_id, task = gateway.create_task_record("Python", 1)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
 
         with (
             patch.object(gateway.os.path, "isfile", return_value=True),
@@ -670,7 +845,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
                 "ai_evaluation": ai_evaluation(),
             }
         )
-        task_id, task = gateway.create_task_record("Python", 2)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            2,
+            session_id=TEST_SESSION_ID,
+        )
 
         extractor = AsyncMock(
             side_effect=[
@@ -710,7 +889,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
                 FakeModelServiceError("private upstream detail"),
             ]
         )
-        task_id, task = gateway.create_task_record("Python", 2)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            2,
+            session_id=TEST_SESSION_ID,
+        )
 
         with patch.object(
             gateway,
@@ -729,7 +912,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_candidate_failures_keep_failed_terminal_state(self):
         self.prepare_pipeline(["RESUME_FAILED"])
-        task_id, task = gateway.create_task_record("Python", 1)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
 
         with patch.object(
             gateway,
@@ -756,7 +943,11 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         gateway.AIModelClient.call_decision_service = AsyncMock(
             side_effect=FakeModelServiceError("private upstream detail")
         )
-        task_id, task = gateway.create_task_record("Python", 1)
+        task_id, task = gateway.create_task_record(
+            "Python",
+            1,
+            session_id=TEST_SESSION_ID,
+        )
 
         with patch.object(
             gateway,
