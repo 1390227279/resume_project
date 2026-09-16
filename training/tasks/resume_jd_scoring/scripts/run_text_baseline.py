@@ -245,7 +245,7 @@ def main() -> int:
                 scores[(jd_id, row["resume_id"])] = float(score)
     else:
         encoder = BGEEncoder(model_path, device, max_length, batch_size)
-        all_texts = [jd_texts[jd_id] for jd_id in sorted(jd_texts)]
+        all_texts = ["Represent this sentence for searching relevant passages: " + jd_texts[jd_id] for jd_id in sorted(jd_texts)]
         all_texts += [source_texts[resume_id] for resume_id in sorted(resume_ids)]
         vectors = encoder.encode(all_texts)
         jd_vectors = {
