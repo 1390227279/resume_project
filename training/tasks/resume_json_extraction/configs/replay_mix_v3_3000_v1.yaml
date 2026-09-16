@@ -1,0 +1,25 @@
+mix:
+  id: replay_mix_v3_3000_v1
+  seed: 20260830
+  base_model: /root/resume/models/deepseek_vl
+  output_data: /root/resume/training/tasks/resume_json_extraction/prepared_data/v3_3000_v2_replay_train.jsonl
+  output_report: /root/resume/training/tasks/resume_json_extraction/prepared_data/v3_3000_v2_replay_report.json
+  prompt: |-
+    Extract only facts visible in this resume image.
+    Return exactly one JSON object with the required schema.
+    Use empty strings or empty arrays for missing facts.
+    Never guess, explain, score, or return Markdown fences.
+  sources:
+    - name: v3_train
+      dataset_root: /root/resume/data/synthetic_resume_v3_3000
+      data: /root/resume/data/synthetic_resume_v3_3000/data/splits/train.jsonl
+      split: train
+      sample_count: 2400
+      selection: all
+    - name: v2_replay
+      dataset_root: /root/resume/data/synthetic_resume_v2_1000
+      data: /root/resume/data/synthetic_resume_v2_1000/data/splits/train.jsonl
+      split: train
+      sample_count: 500
+      selection: target_token_bins
+      length_bins: 4

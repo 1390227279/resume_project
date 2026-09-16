@@ -55,3 +55,20 @@ Thumbs.db
 !reports/*.md
 
 /run/
+
+# 训练源码与配置需要版本控制；实验运行产生物不提交
+!training/
+!training/**/*.md
+training/**/runs/
+training/**/outputs/
+training/**/prepared_data/
+training/**/__pycache__/
+training/**/*.log
+
+# 训练过程产生的大型中间文件
+training/**/*.pt
+training/**/*.safetensors
+training/**/*.bin
+training/**/*.jsonl
+training/**/*.html
+training/**/*.png

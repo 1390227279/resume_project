@@ -1,0 +1,17 @@
+experiment:
+  id: candidate_validation_long24_v1
+  description: Frozen validation pressure set with gold targets from 1025 to 1536 tokens
+  seed: 20260815
+
+paths:
+  base_model: /root/resume/models/deepseek_vl
+  dataset_root: /root/resume/data/private/resume_jd_match_dataset
+  train_data: prepared_data/validation.jsonl
+  sample_ids: configs/candidate_validation_long24_samples_v1.json
+
+selection:
+  split: validation
+  sample_count: 24
+  length_bins: 4
+  min_target_tokens: 1025
+  max_target_tokens: 1536

@@ -1,0 +1,59 @@
+task:
+  id: resume_json_extraction_baseline_v1
+  description: Frozen zero-shot baseline for resume image to ParsedResume JSON
+  input: resume_page_image
+  output: parsed_resume_json
+  language_scope: english_synthetic_v1
+
+paths:
+  dataset_root: /root/resume/data/private/resume_jd_match_dataset
+  prepared_data_dir: prepared_data
+  schema: schemas/parsed_resume.schema.json
+  runs_dir: runs
+
+prompt: |-
+  Read this resume and extract its information as valid JSON.
+  Output only one JSON object.
+
+baseline:
+  base_model: /root/resume/models/deepseek_vl
+  development_split: validation
+  held_out_split: test
+  inference:
+    attention_implementation: eager
+    dtype: float16
+    base_size: 1024
+    image_size: 640
+    crop_mode: true
+  generation:
+    do_sample: false
+    max_new_tokens: 1536
+    max_context_tokens: 8192
+    eos_token_id: 1
+    pad_token_id: 1
+    no_repeat_ngram_size: 35
+  frozen:
+    version: baseline_v1
+    split: validation
+    sample_ids_file: configs/baseline_samples_v1.json
+    expected_sample_count: 20
+    artifact_sha256:
+      model_config: da6e0dd1a6d86924c67bcdf4a8aaa6984be8dedde36c18c9bb0cd00337eaf926
+      model_index: 229178d622a3cba27731266060f706e825f32b325d06903f48b8ca5f89daa7b4
+      tokenizer: 6d01985068f515b0f4172b3ec74ffb6d591e87aecaa9d0237c7da4da9cd9cf50
+      schema: 30ec6d003360579954395af7c22b95456a30b1c0a1ee2bedf383c1b4bd51e556
+  metrics:
+    - json_parse_rate
+    - schema_valid_rate
+    - basics_exact_match
+    - work_precision_recall_f1
+    - education_precision_recall_f1
+    - skills_precision_recall_f1
+    - hallucination_rate
+    - complete_success_rate
+    - empty_output_rate
+    - truncation_rate
+    - repetitive_output_rate
+    - latency_seconds
+    - peak_gpu_memory_mb
+

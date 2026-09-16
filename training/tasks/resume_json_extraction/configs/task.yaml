@@ -1,0 +1,80 @@
+task:
+  id: resume_json_extraction_v1
+  description: Resume page image to production ParsedResume JSON
+  input: resume_page_image
+  output: parsed_resume_json
+  language_scope: english_synthetic_v1
+
+paths:
+  dataset_root: /root/resume/data/private/resume_jd_match_dataset
+  source_splits:
+    train: data/splits/train.jsonl
+    validation: data/splits/validation.jsonl
+    test: data/splits/test.jsonl
+  prepared_data_dir: prepared_data
+  schema: schemas/parsed_resume.schema.json
+  runs_dir: runs
+
+dataset:
+  group_key: metadata.resume_id
+  image_key: input.image_path
+  target_key: output.resume_json
+  one_sample_per_resume: true
+  expected_unique_counts:
+    train: 2717
+    validation: 340
+    test: 339
+  forbidden_training_inputs:
+    - input.jd
+    - jd
+    - output.evaluation
+    - output.scores
+  allowed_privacy_levels:
+    - public_synthetic
+
+output_contract:
+  top_level_fields:
+    - basics
+    - work
+    - education
+    - skills
+  json_compact: true
+  empty_value_policy: empty_string_or_array
+  additional_properties: false
+
+prompt: |-
+  Extract only facts visible in this resume image.
+  Return exactly one JSON object with the required schema.
+  Use empty strings or empty arrays for missing facts.
+  Never guess, explain, score, or return Markdown fences.
+
+baseline:
+  base_model: /root/resume/models/deepseek_vl
+  evaluation_split: test
+  development_split: validation
+  inference:
+    attention_implementation: eager
+    dtype: float16
+    base_size: 1024
+    image_size: 640
+    crop_mode: true
+  generation:
+    do_sample: false
+    max_new_tokens: 1536
+    max_context_tokens: 8192
+    eos_token_id: 1
+    pad_token_id: 1
+    no_repeat_ngram_size: 35
+  metrics:
+    - json_parse_rate
+    - schema_valid_rate
+    - basics_exact_match
+    - work_precision_recall_f1
+    - education_precision_recall_f1
+    - skills_precision_recall_f1
+    - hallucination_rate
+    - complete_success_rate
+    - empty_output_rate
+    - truncation_rate
+    - latency_seconds
+    - peak_gpu_memory_mb

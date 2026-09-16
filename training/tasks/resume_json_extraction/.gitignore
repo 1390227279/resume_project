@@ -1,0 +1,6 @@
+prepared_data/
+outputs/
+runs/
+__pycache__/
+*.pyc
+

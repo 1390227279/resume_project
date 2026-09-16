@@ -1,0 +1,15 @@
+{
+  "id": "overfit8_train_v1",
+  "split": "train",
+  "selection_note": "Eight short targets covering empty and populated work, education, and skills arrays.",
+  "sample_ids": [
+    "OCRJSON_deepseek_resume_2810",
+    "OCRJSON_deepseek_resume_3923",
+    "OCRJSON_deepseek_resume_3968",
+    "OCRJSON_deepseek_resume_2635",
+    "OCRJSON_deepseek_resume_3092",
+    "OCRJSON_deepseek_resume_2832",
+    "OCRJSON_deepseek_resume_2739",
+    "OCRJSON_deepseek_resume_2776"
+  ]
+}

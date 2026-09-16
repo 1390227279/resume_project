@@ -1,0 +1,82 @@
+# Replace REPLACE_WITH_FINAL_V3_DATASET after the final dataset arrives, then
+# build the mixed JSONL, training manifest, and validation manifest in order.
+experiment:
+  id: extraction_v3_3000_replay_v1
+  description: Final Resume Schema v2 LoRA initialized from V2 with V3 diversity and V2 replay
+  seed: 20260901
+
+paths:
+  base_model: /root/resume/models/deepseek_vl
+  init_adapter: /root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2
+  dataset_root: /root/resume
+  train_data: /root/resume/training/tasks/resume_json_extraction/prepared_data/v3_3000_v2_replay_train.jsonl
+  validation_data: /root/resume/data/REPLACE_WITH_FINAL_V3_DATASET/data/splits/validation.jsonl
+  sample_ids: configs/manifests/extraction_v3_3000_replay_train.json
+  validation_sample_ids: configs/manifests/extraction_v3_3000_validation.json
+  outputs_dir: outputs/v3_final
+  runs_dir: runs/v3_final
+
+selection:
+  split: train
+  sample_count: 2900
+  length_bins: 4
+  min_target_tokens: 1
+  max_target_tokens: 3072
+
+output_contract:
+  schema_version: resume-v2.0
+  required_nonempty_sections: []
+
+prompt: |-
+  Extract only facts visible in this resume image.
+  Return exactly one JSON object with the required schema.
+  Use empty strings or empty arrays for missing facts.
+  Never guess, explain, score, or return Markdown fences.
+
+prompt_source: config
+
+prompt_tokens:
+  image_token: <image>
+  image_token_id: 128815
+  bos_token_id: 0
+  eos_token_id: 1
+
+image:
+  crop_mode: true
+  base_size: 1024
+  image_size: 640
+  patch_size: 16
+  downsample_ratio: 4
+
+model:
+  dtype: float16
+  attention_implementation: eager
+  local_files_only: true
+
+lora:
+  rank: 4
+  alpha: 8
+  dropout: 0.0
+  bias: none
+  target_modules: [q_proj, v_proj]
+
+training:
+  epochs: 2
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  learning_rate: 0.00005
+  weight_decay: 0.0
+  fp16_init_scale: 32768.0
+  max_grad_norm: 1.0
+  max_target_tokens: 3072
+  shuffle_each_epoch: true
+  console_log_every_steps: 100
+  save_epochs: [1, 2]
+  minimum_free_disk_gb: 10
+
+validation:
+  enabled: true
+  split: validation
+  sample_count: 300
+  patience: 1
+  min_delta: 0.0001

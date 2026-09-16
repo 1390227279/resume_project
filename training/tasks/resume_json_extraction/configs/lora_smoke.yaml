@@ -1,0 +1,48 @@
+experiment:
+  id: lora_smoke_v1
+  description: One-sample, one-step LoRA compatibility test for resume JSON extraction
+  seed: 20260812
+
+paths:
+  base_model: /root/resume/models/deepseek_vl
+  dataset_root: /root/resume/data/private/resume_jd_match_dataset
+  train_data: prepared_data/train.jsonl
+  outputs_dir: outputs
+  runs_dir: runs
+
+sample:
+  selection: shortest_target_tokens
+  max_target_tokens: 512
+
+prompt:
+  image_token: <image>
+  image_token_id: 128815
+  bos_token_id: 0
+  eos_token_id: 1
+
+image:
+  crop_mode: true
+  base_size: 1024
+  image_size: 640
+  patch_size: 16
+  downsample_ratio: 4
+
+model:
+  dtype: float16
+  attention_implementation: eager
+  local_files_only: true
+
+lora:
+  rank: 4
+  alpha: 8
+  dropout: 0.0
+  bias: none
+  target_modules:
+    - q_proj
+    - v_proj
+
+optimizer:
+  name: AdamW
+  learning_rate: 0.0001
+  weight_decay: 0.0
+

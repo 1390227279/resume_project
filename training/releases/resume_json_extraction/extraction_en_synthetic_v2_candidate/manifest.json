@@ -1,0 +1,214 @@
+{
+  "artifacts": {
+    "adapter": {
+      "adapter_config": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2/adapter_config.json",
+        "sha256": "78cfda421f40f7a2b31b1f28bf58455bc38008d46465766aabb4e6aa624b6313",
+        "size_bytes": 654
+      },
+      "adapter_weights": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2/adapter_model.safetensors",
+        "sha256": "fa999a70e75c3880328fed1748ecd0c2b590b97ba10092c4baf4e164c5ed8969",
+        "size_bytes": 989272
+      },
+      "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2"
+    },
+    "base_model_config": {
+      "path": "/root/resume/models/deepseek_vl/config.json",
+      "sha256": "da6e0dd1a6d86924c67bcdf4a8aaa6984be8dedde36c18c9bb0cd00337eaf926",
+      "size_bytes": 3025
+    },
+    "schema": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/schemas/parsed_resume_v2.schema.json",
+      "sha256": "c34b068f74329a01750d7c38fb4434b5879011f8e1823c6e896d45e4068b7085",
+      "size_bytes": 2600
+    },
+    "task_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/task_v2.yaml",
+      "sha256": "925dd0d2c649898c412c89b81689985d85d7a1cb36b35fd43baf8297fcb6908d",
+      "size_bytes": 2008
+    },
+    "train_manifest": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/manifests/extraction_v2_1000_train.json",
+      "sha256": "f5fa5525e2ae6a806b14bd84dd5d75d64c10fbfde852704222ed06d3aefd4d90",
+      "size_bytes": 26925
+    },
+    "training_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/extraction_v2_1000_lora_v1.yaml",
+      "sha256": "367d9a9e83cee11459fa57e9b01270c6fbee541db0a37618f7974b96eceb128a",
+      "size_bytes": 1911
+    },
+    "training_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v2/extraction_v2_1000_lora_v1_20260826_113258/report.json",
+      "sha256": "f6b3343de6410b371b09f86dd6ae8f17672ddc0e59bfba844d08193319fbd6e7",
+      "size_bytes": 41481
+    },
+    "validation_manifest": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/manifests/extraction_v2_1000_validation.json",
+      "sha256": "223858f9f0359ba15f79f2a35e826856c077fd9d448220f2a2bf1b44a9ff1530",
+      "size_bytes": 3829
+    }
+  },
+  "created_at": "2026-08-26T15:33:48.096975Z",
+  "dataset": {
+    "fixed_counts": {
+      "test": 100,
+      "train": 800,
+      "validation": 100
+    },
+    "readme": {
+      "path": "/root/resume/data/synthetic_resume_v2_1000/README.md",
+      "sha256": "450fd1347b6a211a032125080f3fbc5212930017d2c028b4027ebbf3c674c9a6",
+      "size_bytes": 12320
+    },
+    "root": "/root/resume/data/synthetic_resume_v2_1000",
+    "test_split": {
+      "path": "/root/resume/data/synthetic_resume_v2_1000/data/splits/test.jsonl",
+      "sha256": "478b8fab900606a9099dbb03997d6219f02112778966fd8c6767669e2bc927c0",
+      "size_bytes": 638764
+    },
+    "train_split": {
+      "path": "/root/resume/data/synthetic_resume_v2_1000/data/splits/train.jsonl",
+      "sha256": "43a6ea0e4c3aea10f6c3d6d06064fe6290349e6adee3f7a25bb58acc9385ba64",
+      "size_bytes": 5073706
+    },
+    "validation_report": {
+      "path": "/root/resume/data/synthetic_resume_v2_1000/data/reports/validation_report.json",
+      "sha256": "9b3cf40a956ac669f8d31578a69fef0c87da3ec789d5fcdf2ff8e60dfa8f093e",
+      "size_bytes": 5903
+    },
+    "validation_split": {
+      "path": "/root/resume/data/synthetic_resume_v2_1000/data/splits/validation.jsonl",
+      "sha256": "1ec38adac44b0afadc1f904369c88569b160395453f2eac39f3859372c401a53",
+      "size_bytes": 633336
+    }
+  },
+  "deployment_approved": false,
+  "evaluation": {
+    "epoch1_validation100": {
+      "basics_field_accuracy": 1.0,
+      "complete_success_rate": 0.71,
+      "education_f1": 0.9868995633187774,
+      "failure_counts": {
+        "JSON_NOT_FOUND": 2,
+        "SCHEMA_INVALID": 17
+      },
+      "hallucination_rate": 0.003898635477582846,
+      "json_parse_rate": 0.98,
+      "projects_f1": 0.9981167608286252,
+      "repetitive_output_rate": 0.01,
+      "sample_count": 100,
+      "schema_valid_rate": 0.81,
+      "skills_f1": 0.9969418960244648,
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v2/v2_lora_epoch1_validation100_v1/summary.json",
+        "sha256": "30c39c07bbc1883e1109a5cd9108c9a063d2d69f379e0feac0f282f6498086a2",
+        "size_bytes": 3867
+      },
+      "truncation_rate": 0.0,
+      "work_f1": 1.0
+    },
+    "epoch2_test100_final": {
+      "basics_field_accuracy": 1.0,
+      "complete_success_rate": 0.89,
+      "education_f1": 1.0,
+      "failure_counts": {
+        "JSON_NOT_FOUND": 2,
+        "SCHEMA_INVALID": 1
+      },
+      "hallucination_rate": 0.002583979328165375,
+      "json_parse_rate": 0.98,
+      "projects_f1": 0.994475138121547,
+      "repetitive_output_rate": 0.0,
+      "sample_count": 100,
+      "schema_valid_rate": 0.97,
+      "skills_f1": 1.0,
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v2/v2_lora_epoch2_test100_final_v1/summary.json",
+        "sha256": "d7198fd77e8a61ec8b49cf994a66f1a7059377edbd3c1fb2c4da6c63a743c7cf",
+        "size_bytes": 3782
+      },
+      "truncation_rate": 0.0,
+      "work_f1": 0.9959294436906377
+    },
+    "epoch2_validation100": {
+      "basics_field_accuracy": 1.0,
+      "complete_success_rate": 0.89,
+      "education_f1": 1.0,
+      "failure_counts": {
+        "SCHEMA_INVALID": 3
+      },
+      "hallucination_rate": 0.0,
+      "json_parse_rate": 1.0,
+      "projects_f1": 0.9947643979057591,
+      "repetitive_output_rate": 0.0,
+      "sample_count": 100,
+      "schema_valid_rate": 0.97,
+      "skills_f1": 1.0,
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v2/v2_lora_epoch2_validation100_v1/summary.json",
+        "sha256": "8dc6b9fa9103ab9e222133a631d3b8d1ee9c1b61747a73da276478fae3714674",
+        "size_bytes": 3730
+      },
+      "truncation_rate": 0.0,
+      "work_f1": 1.0
+    },
+    "untrained_validation100": {
+      "basics_field_accuracy": 0.0,
+      "complete_success_rate": 0.0,
+      "education_f1": 0.0,
+      "failure_counts": {
+        "EMPTY_OUTPUT": 51,
+        "JSON_NOT_FOUND": 47,
+        "SCHEMA_INVALID": 2
+      },
+      "hallucination_rate": null,
+      "json_parse_rate": 0.02,
+      "projects_f1": 0.0,
+      "repetitive_output_rate": 0.32,
+      "sample_count": 100,
+      "schema_valid_rate": 0.0,
+      "skills_f1": 0.0,
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v2/v2_untrained_validation100_v1/summary.json",
+        "sha256": "ba87bf33482ac3ed1381f3f485759e5e461a8a61cb9047472c0d6a2cfb8ac63f",
+        "size_bytes": 3405
+      },
+      "truncation_rate": 0.15,
+      "work_f1": 0.0
+    }
+  },
+  "known_limitations": [
+    "The held-out test set is synthetic English resume data.",
+    "Real-world template, scan-quality and domain generalization require separate evaluation.",
+    "Three test predictions did not complete the strict end-to-end contract.",
+    "The adapter performs extraction only; job matching remains a downstream Qwen/backend task."
+  ],
+  "release_id": "extraction_en_synthetic_v2_candidate",
+  "scope": {
+    "input_policy": "one_resume_one_image_one_model_call",
+    "not_trained_for": [
+      "job_matching",
+      "candidate_scoring",
+      "chinese_ocr"
+    ],
+    "schema_version": "resume-v2.0",
+    "source_type": "public_synthetic",
+    "task": "one_complete_english_resume_image_to_resume_v2_json",
+    "training_language": "english"
+  },
+  "selection": {
+    "selected_checkpoint": "epoch-2",
+    "selected_using": "fixed_validation_100_before_test_read",
+    "selection_priority": [
+      "schema_valid_rate",
+      "complete_success_rate",
+      "json_parse_rate",
+      "hallucination_rate",
+      "field_f1"
+    ],
+    "test_used_for_selection": false
+  },
+  "status": "candidate_frozen",
+  "version": 2
+}

@@ -1,0 +1,30 @@
+experiment:
+  id: prompt_comparison_v1
+  split: validation
+  sample_limit: 5
+  profiles:
+    - json_simple
+    - json_schema_skeleton
+    - json_schema_explicit
+
+profiles:
+  json_simple:
+    description: Short JSON-only instruction without a field template
+    prompt: |-
+      Read this resume and extract its information as valid JSON.
+      Output only one JSON object.
+
+  json_schema_skeleton:
+    description: Compact exact output skeleton with positive instructions
+    prompt: |-
+      Read this resume and return one valid JSON object using exactly this structure:
+      {"basics":{"name":"","label":"","email":"","phone":""},"work":[],"education":[],"skills":[]}
+      Fill visible facts. Keep missing scalar values as "" and missing lists as []. Output JSON only.
+
+  json_schema_explicit:
+    description: Exact schema including every nested array item field
+    prompt: |-
+      Extract the visible resume facts into one valid JSON object with exactly these fields:
+      {"basics":{"name":"","label":"","email":"","phone":""},"work":[{"name":"","position":"","startDate":"","endDate":"","summary":""}],"education":[{"institution":"","area":"","studyType":"","startDate":"","endDate":""}],"skills":[{"name":"","keywords":[]}]}
+      Use [] when a section has no visible entries and "" for a missing scalar value. Output JSON only.
+

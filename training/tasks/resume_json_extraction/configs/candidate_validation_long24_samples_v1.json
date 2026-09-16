@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "experiment_id": "candidate_validation_long24_v1",
+  "created_at": "2026-08-15T14:31:15.033417Z",
+  "split": "validation",
+  "selection_method": "seeded_equal_frequency_target_token_bins",
+  "seed": 20260815,
+  "sample_count": 24,
+  "source_row_count": 340,
+  "eligible_row_count": 24,
+  "excluded_too_short": 313,
+  "excluded_too_long": 3,
+  "min_target_tokens": 1025,
+  "max_target_tokens": 1536,
+  "source_data_sha256": "c57f6085383922ba3f2799dc8580b9f6fcb35159e8250a86665ed1099890bdfd",
+  "config_sha256": "a0d5b605797a86e7ab939ff14dad1d6f9d71871c84095c7d7fe0ca3a69b22112",
+  "section_nonempty_counts": {
+    "work": 24,
+    "education": 24,
+    "skills": 24
+  },
+  "length_bins": [
+    {
+      "bin": 1,
+      "eligible_count": 6,
+      "selected_count": 6,
+      "min_target_tokens": 1040,
+      "max_target_tokens": 1060
+    },
+    {
+      "bin": 2,
+      "eligible_count": 6,
+      "selected_count": 6,
+      "min_target_tokens": 1068,
+      "max_target_tokens": 1181
+    },
+    {
+      "bin": 3,
+      "eligible_count": 6,
+      "selected_count": 6,
+      "min_target_tokens": 1187,
+      "max_target_tokens": 1300
+    },
+    {
+      "bin": 4,
+      "eligible_count": 6,
+      "selected_count": 6,
+      "min_target_tokens": 1348,
+      "max_target_tokens": 1536
+    }
+  ],
+  "sample_ids": [
+    "OCRJSON_deepseek_resume_2356",
+    "OCRJSON_deepseek_resume_3535",
+    "OCRJSON_deepseek_resume_0939",
+    "OCRJSON_deepseek_resume_1896",
+    "OCRJSON_deepseek_resume_0837",
+    "OCRJSON_deepseek_resume_2063",
+    "OCRJSON_deepseek_resume_1345",
+    "OCRJSON_deepseek_resume_1717",
+    "OCRJSON_deepseek_resume_0885",
+    "OCRJSON_deepseek_resume_0231",
+    "OCRJSON_deepseek_resume_0429",
+    "OCRJSON_deepseek_resume_2506",
+    "OCRJSON_deepseek_resume_0190",
+    "OCRJSON_deepseek_resume_2665",
+    "OCRJSON_deepseek_resume_2308",
+    "OCRJSON_deepseek_resume_0318",
+    "OCRJSON_deepseek_resume_1430",
+    "OCRJSON_deepseek_resume_3223",
+    "OCRJSON_deepseek_resume_2257",
+    "OCRJSON_deepseek_resume_4069",
+    "OCRJSON_deepseek_resume_0753",
+    "OCRJSON_deepseek_resume_1190",
+    "OCRJSON_deepseek_resume_0141",
+    "OCRJSON_deepseek_resume_0051"
+  ]
+}

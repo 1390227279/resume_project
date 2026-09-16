@@ -1,0 +1,72 @@
+task:
+  id: resume_json_extraction_v3_3000_dataset
+  description: Final English synthetic resume dataset contract validation
+  input: complete_resume_long_image
+  output: resume_v2_json
+  language_scope: english
+
+paths:
+  dataset_root: /root/resume/data/synthetic_resume_v3_3000
+  source_splits:
+    train: data/splits/train.jsonl
+    validation: data/splits/validation.jsonl
+    test: data/splits/test.jsonl
+  prepared_data_dir: /root/resume/data/synthetic_resume_v3_3000/data/splits
+  schema: schemas/parsed_resume_v2.schema.json
+  runs_dir: runs/v3_final
+
+dataset:
+  group_key: resume_id
+  image_key: image
+  target_key: target
+  one_sample_per_resume: true
+  expected_unique_counts:
+    train: 2400
+    validation: 300
+    test: 300
+  forbidden_training_inputs: [jd, evaluation, scores]
+  allowed_privacy_levels: [public_synthetic]
+
+document_contract:
+  one_resume_one_image: true
+  image_representation: complete_vertical_long_image
+  pdf_render_order: ascending_page_number
+  additional_page_gap_pixels: 0
+  model_calls_per_resume: 1
+
+output_contract:
+  schema_version: resume-v2.0
+  top_level_fields: [basics, work, education, projects, skills]
+  required_nonempty_sections: []
+  json_compact: true
+  empty_value_policy: empty_string_or_array
+  additional_properties: false
+
+prompt: |-
+  Read this English resume image as a document transcription task.
+  Reconstruct only the information that is visibly printed; do not infer missing facts.
+  Return one JSON object that exactly follows Resume Schema v2.
+  Preserve the visible wording of names, titles, organizations, dates, project descriptions, and skills.
+  Use empty strings or empty arrays when a field is absent.
+  Return JSON only, with no explanation, score, Markdown, or additional keys.
+
+baseline:
+  base_model: /root/resume/models/deepseek_vl
+  evaluation_split: test
+  development_split: validation
+  inference:
+    attention_implementation: eager
+    dtype: float16
+    base_size: 1024
+    image_size: 640
+    crop_mode: true
+  generation:
+    do_sample: false
+    max_new_tokens: 3072
+    max_context_tokens: 8192
+    eos_token_id: 1
+    pad_token_id: 1
+    no_repeat_ngram_size: 35
+    json_completion_guard: false
+    json_suffix_repair: true
+  metrics_version: v2

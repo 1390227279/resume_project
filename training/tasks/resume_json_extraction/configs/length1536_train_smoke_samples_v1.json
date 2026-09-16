@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "experiment_id": "length1536_train_smoke_v1",
+  "created_at": "2026-08-16T01:41:16.834403Z",
+  "split": "train",
+  "selection_method": "seeded_equal_frequency_target_token_bins",
+  "seed": 20260816,
+  "sample_count": 1,
+  "source_row_count": 2717,
+  "eligible_row_count": 3,
+  "excluded_too_short": 2656,
+  "excluded_too_long": 58,
+  "min_target_tokens": 1500,
+  "max_target_tokens": 1536,
+  "source_data_sha256": "ad19033a6188357a99fd84dc00812e44cd016970fee40f704e52c65a28e686cc",
+  "config_sha256": "9a1cb110fa0e63760b2fe69b17f029d706ecaa89eb0161f600d5f37ad5fd8e00",
+  "section_nonempty_counts": {
+    "work": 1,
+    "education": 1,
+    "skills": 1
+  },
+  "length_bins": [
+    {
+      "bin": 1,
+      "eligible_count": 3,
+      "selected_count": 1,
+      "min_target_tokens": 1501,
+      "max_target_tokens": 1522
+    }
+  ],
+  "sample_ids": [
+    "OCRJSON_deepseek_resume_2514"
+  ]
+}

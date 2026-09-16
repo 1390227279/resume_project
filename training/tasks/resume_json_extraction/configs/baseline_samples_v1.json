@@ -1,0 +1,26 @@
+{
+  "id": "baseline_validation_20_v1",
+  "split": "validation",
+  "sample_ids": [
+    "OCRJSON_deepseek_resume_0014",
+    "OCRJSON_deepseek_resume_0039",
+    "OCRJSON_deepseek_resume_0041",
+    "OCRJSON_deepseek_resume_0051",
+    "OCRJSON_deepseek_resume_0055",
+    "OCRJSON_deepseek_resume_0069",
+    "OCRJSON_deepseek_resume_0081",
+    "OCRJSON_deepseek_resume_0092",
+    "OCRJSON_deepseek_resume_0095",
+    "OCRJSON_deepseek_resume_0102",
+    "OCRJSON_deepseek_resume_0119",
+    "OCRJSON_deepseek_resume_0125",
+    "OCRJSON_deepseek_resume_0126",
+    "OCRJSON_deepseek_resume_0131",
+    "OCRJSON_deepseek_resume_0136",
+    "OCRJSON_deepseek_resume_0141",
+    "OCRJSON_deepseek_resume_0181",
+    "OCRJSON_deepseek_resume_0190",
+    "OCRJSON_deepseek_resume_0214",
+    "OCRJSON_deepseek_resume_0231"
+  ]
+}

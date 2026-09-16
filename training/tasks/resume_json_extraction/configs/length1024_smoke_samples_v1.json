@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "experiment_id": "length1024_smoke_v1",
+  "created_at": "2026-08-14T09:22:48.404521Z",
+  "split": "train",
+  "selection_method": "seeded_equal_frequency_target_token_bins",
+  "seed": 20260814,
+  "sample_count": 8,
+  "source_row_count": 2717,
+  "eligible_row_count": 137,
+  "excluded_too_short": 2322,
+  "excluded_too_long": 258,
+  "min_target_tokens": 900,
+  "max_target_tokens": 1024,
+  "source_data_sha256": "ad19033a6188357a99fd84dc00812e44cd016970fee40f704e52c65a28e686cc",
+  "config_sha256": "aed8331b68b882aeb6d73abd8534a56af52939240a92817d2fa7929fb6b0bf7c",
+  "section_nonempty_counts": {
+    "work": 8,
+    "education": 8,
+    "skills": 8
+  },
+  "length_bins": [
+    {
+      "bin": 1,
+      "eligible_count": 137,
+      "selected_count": 8,
+      "min_target_tokens": 900,
+      "max_target_tokens": 1024
+    }
+  ],
+  "sample_ids": [
+    "OCRJSON_deepseek_resume_0731",
+    "OCRJSON_deepseek_resume_2928",
+    "OCRJSON_deepseek_resume_1053",
+    "OCRJSON_deepseek_resume_0245",
+    "OCRJSON_deepseek_resume_3237",
+    "OCRJSON_deepseek_resume_0592",
+    "OCRJSON_deepseek_resume_3862",
+    "OCRJSON_deepseek_resume_2446"
+  ]
+}

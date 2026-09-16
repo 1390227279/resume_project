@@ -1,0 +1,68 @@
+experiment:
+  id: overfit8_schema_prompt_v1
+  description: Eight-sample overfit diagnostic with the frozen explicit schema prompt
+  seed: 20260814
+
+paths:
+  base_model: /root/resume/models/deepseek_vl
+  dataset_root: /root/resume/data/private/resume_jd_match_dataset
+  train_data: prepared_data/train.jsonl
+  sample_ids: configs/overfit8_schema_prompt_samples_v1.json
+  outputs_dir: outputs
+  runs_dir: runs
+
+selection:
+  split: train
+  sample_count: 8
+  length_bins: 4
+  min_target_tokens: 1
+  max_target_tokens: 512
+
+prompt: |-
+  Extract the visible resume facts into one valid JSON object with exactly these fields:
+  {"basics":{"name":"","label":"","email":"","phone":""},"work":[{"name":"","position":"","startDate":"","endDate":"","summary":""}],"education":[{"institution":"","area":"","studyType":"","startDate":"","endDate":""}],"skills":[{"name":"","keywords":[]}]}
+  Use [] when a section has no visible entries and "" for a missing scalar value. Output JSON only.
+
+prompt_tokens:
+  image_token: <image>
+  image_token_id: 128815
+  bos_token_id: 0
+  eos_token_id: 1
+
+image:
+  crop_mode: true
+  base_size: 1024
+  image_size: 640
+  patch_size: 16
+  downsample_ratio: 4
+
+model:
+  dtype: float16
+  attention_implementation: eager
+  local_files_only: true
+
+lora:
+  rank: 4
+  alpha: 8
+  dropout: 0.0
+  bias: none
+  target_modules:
+    - q_proj
+    - v_proj
+
+training:
+  epochs: 30
+  batch_size: 1
+  gradient_accumulation_steps: 1
+  learning_rate: 0.0001
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  max_target_tokens: 512
+  shuffle_each_epoch: true
+  console_log_every_steps: 8
+  save_epochs:
+    - 10
+    - 20
+    - 30
+  minimum_free_disk_gb: 10
+  fp16_init_scale: 32768

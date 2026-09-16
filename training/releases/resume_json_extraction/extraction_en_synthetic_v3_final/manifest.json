@@ -1,0 +1,520 @@
+{
+  "artifacts": {
+    "adapter": {
+      "adapter_config": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v3_final/extraction_v3_3000_replay_v1_20260830_122017/checkpoint-epoch-2/adapter_config.json",
+        "sha256": "78cfda421f40f7a2b31b1f28bf58455bc38008d46465766aabb4e6aa624b6313",
+        "size_bytes": 654
+      },
+      "adapter_weights": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v3_final/extraction_v3_3000_replay_v1_20260830_122017/checkpoint-epoch-2/adapter_model.safetensors",
+        "sha256": "5ff26dd26ff1a35fe350b353dca0be0372ca332f0e5ee932af51ca7576ffba61",
+        "size_bytes": 989272
+      },
+      "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v3_final/extraction_v3_3000_replay_v1_20260830_122017/checkpoint-epoch-2"
+    },
+    "base_model_config": {
+      "path": "/root/resume/models/deepseek_vl/config.json",
+      "sha256": "da6e0dd1a6d86924c67bcdf4a8aaa6984be8dedde36c18c9bb0cd00337eaf926",
+      "size_bytes": 3025
+    },
+    "dataset_contract_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/task_v3_3000_dataset.yaml",
+      "sha256": "2776d2cc429fac61243f783c9518bd86a98526a55670e2d3a54090ea46aa8f23",
+      "size_bytes": 2239
+    },
+    "evaluation_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/task_v3_3000_final.yaml",
+      "sha256": "21fe8c5ea18455ad86296d5a4aef8de1d3c1f9dd3a39d803a456cd0319684d2b",
+      "size_bytes": 2015
+    },
+    "initial_v2_adapter": {
+      "adapter_config": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2/adapter_config.json",
+        "sha256": "78cfda421f40f7a2b31b1f28bf58455bc38008d46465766aabb4e6aa624b6313",
+        "size_bytes": 654
+      },
+      "adapter_weights": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2/adapter_model.safetensors",
+        "sha256": "fa999a70e75c3880328fed1748ecd0c2b590b97ba10092c4baf4e164c5ed8969",
+        "size_bytes": 989272
+      },
+      "path": "/root/resume/training/tasks/resume_json_extraction/outputs/v2/extraction_v2_1000_lora_v1_20260826_113258/checkpoint-epoch-2"
+    },
+    "mixed_train_data": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/prepared_data/v3_3000_v2_replay_train.jsonl",
+      "sha256": "fa02f2288cea6ca32bb36accf84c0cdd13df552818286adeebb3af73ad3a4a44",
+      "size_bytes": 31402468
+    },
+    "replay_mix_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/replay_mix_v3_3000_v1.yaml",
+      "sha256": "d07b5cf82628768a6d803b76ad8853dc1bb2552e971ffd710605a2c930be50a6",
+      "size_bytes": 1064
+    },
+    "replay_mix_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/prepared_data/v3_3000_v2_replay_report.json",
+      "sha256": "9c731b1cf3b536ad8574d09020fd9c9749bf58b55b599b8e2137ce2c94df6cb0",
+      "size_bytes": 111157
+    },
+    "schema": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/schemas/parsed_resume_v2.schema.json",
+      "sha256": "c34b068f74329a01750d7c38fb4434b5879011f8e1823c6e896d45e4068b7085",
+      "size_bytes": 2600
+    },
+    "train_manifest": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/manifests/extraction_v3_3000_replay_train.json",
+      "sha256": "a138249d2a8676dcd14786e314c6e038a7da4003d3060b93acc1bbf74bea315e",
+      "size_bytes": 99373
+    },
+    "training_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/extraction_v3_3000_replay_v1.yaml",
+      "sha256": "9bad9fcf18de4499b00071491d706b41a9f79d6698cb9dffe2916915633f2fdb",
+      "size_bytes": 2087
+    },
+    "training_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/extraction_v3_3000_replay_v1_20260830_122017/report.json",
+      "sha256": "c7b54bde32d3cec2104934cca979502b92d4447ef7cef381c892e4d13bf605ac",
+      "size_bytes": 126594
+    },
+    "validation_manifest": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/manifests/extraction_v3_3000_validation.json",
+      "sha256": "150538d3ffeb09f1abdc7644fdc129eee444fb1eaa0e889e2dbcef68de082886",
+      "size_bytes": 10885
+    }
+  },
+  "created_at": "2026-08-31T15:03:32.182622Z",
+  "dataset": {
+    "fixed_counts": {
+      "test": 300,
+      "train": 2400,
+      "validation": 300
+    },
+    "project_validation_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/dataset_validation_report.json",
+      "sha256": "7ac8010e53cc0bbb22c90520788837c198fc500a007ed90ab764bfdd1a05445c",
+      "size_bytes": 1385
+    },
+    "readme": {
+      "path": "/root/resume/data/synthetic_resume_v3_3000/README.md",
+      "sha256": "649387988fc38e4e47f5a8cd0232851faf3a11407f0d41ed82c978af57d90a6e",
+      "size_bytes": 2189
+    },
+    "root": "/root/resume/data/synthetic_resume_v3_3000",
+    "source_validation_report": {
+      "path": "/root/resume/data/synthetic_resume_v3_3000/data/reports/validation_report.json",
+      "sha256": "92442b56bcb7e57964d4e0f568e7d1453d439b5dca9f6f470e99e18137faeeb8",
+      "size_bytes": 8251
+    },
+    "test_split_integrity_only": {
+      "path": "/root/resume/data/synthetic_resume_v3_3000/data/splits/test.jsonl",
+      "sha256": "451d14d2395abee59177a43ca02ade03b2c9ca3d434236f7156e65e2f64bd716",
+      "size_bytes": 3637652
+    },
+    "train_split": {
+      "path": "/root/resume/data/synthetic_resume_v3_3000/data/splits/train.jsonl",
+      "sha256": "e8075dc88651f8bf149a533e796a1c9b7e6b8356ee6d605c28b95f84a88fdc16",
+      "size_bytes": 29148361
+    },
+    "training_mix": {
+      "total": 2900,
+      "v2_replay": 500,
+      "v3_train": 2400
+    },
+    "validation_split": {
+      "path": "/root/resume/data/synthetic_resume_v3_3000/data/splits/validation.jsonl",
+      "sha256": "bea71f67df0202245d029704f65e566f7fe2d3da40be41880295fc4a080fef2e",
+      "size_bytes": 3624151
+    }
+  },
+  "deployment_approved": false,
+  "final_result": {
+    "complete_success_rate": 0.47,
+    "failure_counts": {
+      "JSON_NOT_FOUND": 15,
+      "SCHEMA_INVALID": 6
+    },
+    "hallucination_rate": 0.0019461563412260785,
+    "json_parse_rate": 0.95,
+    "sample_count": 300,
+    "schema_valid_rate": 0.93,
+    "semantic_coverage_rate": 0.93,
+    "truncation_rate": 0.01
+  },
+  "known_limitations": [
+    "Training, validation and held-out test data are synthetic English resumes.",
+    "The test schema-valid rate is 93%; failed JSON remains visible in the final metrics.",
+    "BERTScore is continuous semantic similarity and has no calibrated correctness threshold.",
+    "Long-image inference averages about 46 seconds per resume on the tested V100 GPU.",
+    "Chinese OCR and real-world scan generalization are outside this release's evidence.",
+    "The adapter performs extraction only; job matching and scoring remain downstream tasks."
+  ],
+  "metric_policy": {
+    "bertscore_reported_with_coverage": true,
+    "bertscore_threshold": "not_calibrated",
+    "facts": "normalized_strict_or_date_match",
+    "free_text": "bertscore_primary_lexical_auxiliary",
+    "single_composite_score": false
+  },
+  "next_stage": {
+    "allowed_work": [
+      "challenge_pressure_test_without_tuning",
+      "representative_document_demonstration",
+      "backend_adapter_integration",
+      "documentation_and_presentation"
+    ],
+    "model_changes_allowed": false
+  },
+  "provenance": {
+    "candidate_manifest": {
+      "path": "/root/resume/training/releases/resume_json_extraction/extraction_en_synthetic_v3_candidate/manifest.json",
+      "sha256": "1b62c99f8111ef1072865800c4263cfece6b3fd5a82e90a293680d266da3230d",
+      "size_bytes": 15486
+    },
+    "candidate_release_id": "extraction_en_synthetic_v3_candidate",
+    "test_run": "v3_final_epoch2_test300_final_v1",
+    "test_run_was_not_used_for_tuning": true
+  },
+  "release_id": "extraction_en_synthetic_v3_final",
+  "scope": {
+    "input_policy": "one_resume_one_long_image_one_model_call",
+    "not_trained_for": [
+      "job_matching",
+      "candidate_scoring",
+      "chinese_ocr"
+    ],
+    "schema_version": "resume-v2.0",
+    "source_type": "public_synthetic",
+    "task": "one_complete_english_resume_long_image_to_resume_v2_json",
+    "training_language": "english"
+  },
+  "selection": {
+    "candidate_frozen_before_test": true,
+    "reason": "Epoch 2 improved JSON/schema and semantic coverage substantially while retaining approximately 0.99 BERTScore on free-text fields.",
+    "selected_checkpoint": "epoch-2",
+    "selected_using": "fixed_validation_300_with_hybrid_strict_and_bertscore_metrics",
+    "selection_priority": [
+      "schema_valid_rate",
+      "json_parse_rate",
+      "semantic_coverage_rate",
+      "schema_coverage_adjusted_section_f1",
+      "hallucination_truncation_repetition",
+      "field_bertscore",
+      "complete_exact_success_rate"
+    ],
+    "test_used_for_selection": false
+  },
+  "status": "final_evaluated",
+  "test_evaluated": true,
+  "test_evaluation": {
+    "basics": {
+      "conditional_field_accuracy": 0.9955197132616488,
+      "policy": "normalized_strict_match",
+      "schema_coverage_adjusted_field_accuracy": 0.9258333333333334
+    },
+    "section_item_detection": {
+      "education": {
+        "conditional_f1": 0.9866310160427808,
+        "gold_items": 379,
+        "matched_items": 369,
+        "precision": 1.0,
+        "predicted_items": 369,
+        "recall": 0.9736147757255936,
+        "schema_coverage_adjusted_f1": 0.9175668449197862
+      },
+      "projects": {
+        "conditional_f1": 0.9827586206896551,
+        "gold_items": 703,
+        "matched_items": 684,
+        "precision": 0.9927431059506531,
+        "predicted_items": 689,
+        "recall": 0.972972972972973,
+        "schema_coverage_adjusted_f1": 0.9139655172413793
+      },
+      "skills": {
+        "conditional_f1": 0.9986155976003691,
+        "gold_items": 1085,
+        "matched_items": 1082,
+        "precision": 1.0,
+        "predicted_items": 1082,
+        "recall": 0.9972350230414746,
+        "schema_coverage_adjusted_f1": 0.9287125057683433
+      },
+      "work": {
+        "conditional_f1": 0.9787012987012987,
+        "gold_items": 982,
+        "matched_items": 942,
+        "precision": 0.9989395546129375,
+        "predicted_items": 943,
+        "recall": 0.9592668024439919,
+        "schema_coverage_adjusted_f1": 0.9101922077922079
+      }
+    },
+    "semantic_fields": {
+      "education.area": {
+        "bertscore_f1": 0.9910985142252042,
+        "sample_count": 268
+      },
+      "education.studyType": {
+        "bertscore_f1": 0.9977362439110504,
+        "sample_count": 268
+      },
+      "projects.description": {
+        "bertscore_f1": 0.9941892313367763,
+        "sample_count": 241
+      },
+      "work.position": {
+        "bertscore_f1": 0.9992107502062593,
+        "sample_count": 262
+      },
+      "work.summary": {
+        "bertscore_f1": 0.9960850096231523,
+        "sample_count": 262
+      }
+    },
+    "semantic_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_test300_final_v1/semantic_metrics_bertscore.json",
+      "sha256": "3178b2c4600d6e3166d0b24c4efe3c04446c71e6a5bbb4a0c500176356972d82",
+      "size_bytes": 10405
+    },
+    "strict_summary": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_test300_final_v1/summary.json",
+      "sha256": "6c9216df10d299dcade06d7a18317a6f4685177355a50e3c5a44477bc459d447",
+      "size_bytes": 6066
+    },
+    "structure": {
+      "json_parse_rate": 0.95,
+      "schema_valid_rate": 0.93,
+      "semantic_coverage_rate": 0.93,
+      "skipped_semantic_samples": 21,
+      "structured_samples_evaluated": 279
+    },
+    "unified_report": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_test300_final_v1/unified_evaluation_report.json",
+      "sha256": "4cdc5b10016d8e869147b507665503e071891a5cf05efda6328758d01c9aa1f1",
+      "size_bytes": 8454
+    },
+    "whole_document": {
+      "complete_success_rate": 0.47,
+      "empty_output_rate": 0.0,
+      "failure_counts": {
+        "JSON_NOT_FOUND": 15,
+        "SCHEMA_INVALID": 6
+      },
+      "hallucination_rate": 0.0019461563412260785,
+      "latency_seconds_max": 145.987137,
+      "latency_seconds_mean": 46.38216334333332,
+      "peak_gpu_memory_mb": 10374.53,
+      "repetitive_output_rate": 0.01,
+      "truncation_rate": 0.01
+    }
+  },
+  "validation_evaluation": {
+    "epoch1": {
+      "basics": {
+        "conditional_field_accuracy": 0.989010989010989,
+        "policy": "normalized_strict_match",
+        "schema_coverage_adjusted_field_accuracy": 0.9
+      },
+      "section_item_detection": {
+        "education": {
+          "conditional_f1": 0.9971988795518207,
+          "gold_items": 358,
+          "matched_items": 356,
+          "precision": 1.0,
+          "predicted_items": 356,
+          "recall": 0.994413407821229,
+          "schema_coverage_adjusted_f1": 0.9074509803921569
+        },
+        "projects": {
+          "conditional_f1": 0.9894440534834623,
+          "gold_items": 713,
+          "matched_items": 703,
+          "precision": 0.9929378531073446,
+          "predicted_items": 708,
+          "recall": 0.9859747545582047,
+          "schema_coverage_adjusted_f1": 0.9003940886699507
+        },
+        "skills": {
+          "conditional_f1": 0.9952015355086373,
+          "gold_items": 1047,
+          "matched_items": 1037,
+          "precision": 1.0,
+          "predicted_items": 1037,
+          "recall": 0.9904489016236867,
+          "schema_coverage_adjusted_f1": 0.90563339731286
+        },
+        "work": {
+          "conditional_f1": 0.9912235415591122,
+          "gold_items": 975,
+          "matched_items": 960,
+          "precision": 0.997920997920998,
+          "predicted_items": 962,
+          "recall": 0.9846153846153847,
+          "schema_coverage_adjusted_f1": 0.9020134228187922
+        }
+      },
+      "semantic_fields": {
+        "education.area": {
+          "bertscore_f1": 0.9928460589318135,
+          "sample_count": 268
+        },
+        "education.studyType": {
+          "bertscore_f1": 0.9965328500786824,
+          "sample_count": 268
+        },
+        "projects.description": {
+          "bertscore_f1": 0.9924424799367936,
+          "sample_count": 229
+        },
+        "work.position": {
+          "bertscore_f1": 0.9950952429010944,
+          "sample_count": 266
+        },
+        "work.summary": {
+          "bertscore_f1": 0.9941639918869981,
+          "sample_count": 266
+        }
+      },
+      "semantic_report": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch1_validation300_v1/semantic_metrics_bertscore.json",
+        "sha256": "fd46f64538e8755d36af6c9ec07e10140665177a63967adfb9de73f82b171fae",
+        "size_bytes": 11009
+      },
+      "strict_summary": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch1_validation300_v1/summary.json",
+        "sha256": "99eb86376c00f4602e995c8a475767ae7de8e5ee62954f2306faf907b05ae2e3",
+        "size_bytes": 6070
+      },
+      "structure": {
+        "json_parse_rate": 0.9333333333333333,
+        "schema_valid_rate": 0.91,
+        "semantic_coverage_rate": 0.91,
+        "skipped_semantic_samples": 27,
+        "structured_samples_evaluated": 273
+      },
+      "unified_report": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch1_validation300_v1/unified_evaluation_report.json",
+        "sha256": "63649cb8b9c9489a42a0f3ff459d6fbe3951d01a87a7a0e74412c95b80548d11",
+        "size_bytes": 8470
+      },
+      "whole_document": {
+        "complete_success_rate": 0.48333333333333334,
+        "empty_output_rate": 0.0,
+        "failure_counts": {
+          "JSON_NOT_FOUND": 20,
+          "SCHEMA_INVALID": 7
+        },
+        "hallucination_rate": 0.002285341168788769,
+        "latency_seconds_max": 147.780204,
+        "latency_seconds_mean": 50.0013951466667,
+        "peak_gpu_memory_mb": 10374.53,
+        "repetitive_output_rate": 0.01,
+        "truncation_rate": 0.01
+      }
+    },
+    "epoch2_selected": {
+      "basics": {
+        "conditional_field_accuracy": 0.9913194444444444,
+        "policy": "normalized_strict_match",
+        "schema_coverage_adjusted_field_accuracy": 0.9516666666666667
+      },
+      "section_item_detection": {
+        "education": {
+          "conditional_f1": 0.9920212765957447,
+          "gold_items": 379,
+          "matched_items": 373,
+          "precision": 1.0,
+          "predicted_items": 373,
+          "recall": 0.9841688654353562,
+          "schema_coverage_adjusted_f1": 0.9523404255319149
+        },
+        "projects": {
+          "conditional_f1": 0.9792642140468228,
+          "gold_items": 762,
+          "matched_items": 732,
+          "precision": 0.9986357435197817,
+          "predicted_items": 733,
+          "recall": 0.9606299212598425,
+          "schema_coverage_adjusted_f1": 0.9400936454849499
+        },
+        "skills": {
+          "conditional_f1": 0.9910313901345291,
+          "gold_items": 1119,
+          "matched_items": 1105,
+          "precision": 0.9945994599459946,
+          "predicted_items": 1111,
+          "recall": 0.9874888293118856,
+          "schema_coverage_adjusted_f1": 0.9513901345291479
+        },
+        "work": {
+          "conditional_f1": 0.9679329057720769,
+          "gold_items": 1043,
+          "matched_items": 981,
+          "precision": 0.9969512195121951,
+          "predicted_items": 984,
+          "recall": 0.9405560882070949,
+          "schema_coverage_adjusted_f1": 0.9292155895411938
+        }
+      },
+      "semantic_fields": {
+        "education.area": {
+          "bertscore_f1": 0.9967581240873464,
+          "sample_count": 281
+        },
+        "education.studyType": {
+          "bertscore_f1": 0.9989482686188722,
+          "sample_count": 281
+        },
+        "projects.description": {
+          "bertscore_f1": 0.9882703703637803,
+          "sample_count": 243
+        },
+        "work.position": {
+          "bertscore_f1": 0.9939898450349598,
+          "sample_count": 277
+        },
+        "work.summary": {
+          "bertscore_f1": 0.991000557221947,
+          "sample_count": 277
+        }
+      },
+      "semantic_report": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_validation300_v1/semantic_metrics_bertscore.json",
+        "sha256": "0a4ee14d0480b57abdd36fd1e71b4db38b65314e049324785072f15183f28a5c",
+        "size_bytes": 9654
+      },
+      "strict_summary": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_validation300_v1/summary.json",
+        "sha256": "6bfc1605a35d5abe5a77390afe60da0f65140b29cc59b2b784aa96511b74274a",
+        "size_bytes": 6156
+      },
+      "structure": {
+        "json_parse_rate": 0.98,
+        "schema_valid_rate": 0.96,
+        "semantic_coverage_rate": 0.96,
+        "skipped_semantic_samples": 12,
+        "structured_samples_evaluated": 288
+      },
+      "unified_report": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/v3_final/v3_final_epoch2_validation300_v1/unified_evaluation_report.json",
+        "sha256": "e5d6a0491bea0be054a40317417b4e5ef5e29e9881eb8102ecf266fa3ee58054",
+        "size_bytes": 8524
+      },
+      "whole_document": {
+        "complete_success_rate": 0.4666666666666667,
+        "empty_output_rate": 0.0,
+        "failure_counts": {
+          "JSON_NOT_FOUND": 6,
+          "SCHEMA_INVALID": 6
+        },
+        "hallucination_rate": 0.003124023742580444,
+        "latency_seconds_max": 144.883112,
+        "latency_seconds_mean": 46.91329329333334,
+        "peak_gpu_memory_mb": 10374.53,
+        "repetitive_output_rate": 0.0033333333333333335,
+        "truncation_rate": 0.006666666666666667
+      }
+    }
+  },
+  "version": 1
+}

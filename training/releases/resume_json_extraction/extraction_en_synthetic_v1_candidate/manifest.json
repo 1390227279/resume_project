@@ -1,0 +1,148 @@
+{
+  "artifacts": {
+    "adapter": {
+      "files": {
+        "adapter_config.json": {
+          "path": "/root/resume/training/tasks/resume_json_extraction/outputs/extraction2659_long_v1_20260816_015433/checkpoint-epoch-2/adapter_config.json",
+          "sha256": "78cfda421f40f7a2b31b1f28bf58455bc38008d46465766aabb4e6aa624b6313"
+        },
+        "adapter_model.safetensors": {
+          "path": "/root/resume/training/tasks/resume_json_extraction/outputs/extraction2659_long_v1_20260816_015433/checkpoint-epoch-2/adapter_model.safetensors",
+          "sha256": "916c227c5b34b803cffebc438282eb58132541de5b3ef450e70ad010d46d6d1f"
+        }
+      },
+      "path": "/root/resume/training/tasks/resume_json_extraction/outputs/extraction2659_long_v1_20260816_015433/checkpoint-epoch-2"
+    },
+    "prompt_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/prompt_experiments.yaml",
+      "sha256": "efd2e4496d2517126d95543f326892a58ffd5f0536313eb3c03956c6e786e3c2"
+    },
+    "schema": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/schemas/parsed_resume.schema.json",
+      "sha256": "30ec6d003360579954395af7c22b95456a30b1c0a1ee2bedf383c1b4bd51e556"
+    },
+    "training_config": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/extraction2659_long_v1.yaml",
+      "sha256": "9b8ebed2e1e2042bf84852468397e6e1e6453718ae8e5353336f4db9b01c6319"
+    },
+    "training_manifest": {
+      "path": "/root/resume/training/tasks/resume_json_extraction/configs/extraction2659_long_samples_v1.json",
+      "sha256": "fb6aa4458c9f3d431296864eb0eb53626f25b65abe230cd6664abebf47e55f44"
+    }
+  },
+  "created_at": "2026-08-24T08:19:26.961886Z",
+  "deployment_approved": false,
+  "evaluation": {
+    "core_validation60": {
+      "recovered_schema_sample_count": 2,
+      "run_dir": "/root/resume/training/tasks/resume_json_extraction/runs/extraction2659_long_epoch2_validation60_v1",
+      "safe": {
+        "basics_field_accuracy": 0.9517543859649122,
+        "complete_success_rate": 0.03333333333333333,
+        "education": {
+          "f1": 0.28440366972477066,
+          "precision": 0.28703703703703703,
+          "recall": 0.2818181818181818
+        },
+        "hallucination_rate": 0.36379310344827587,
+        "json_parse_rate": 0.95,
+        "schema_valid_rate": 0.95,
+        "skills": {
+          "f1": 0.8639308855291576,
+          "precision": 0.8888888888888888,
+          "recall": 0.8403361344537815
+        },
+        "structured_samples_evaluated": 57,
+        "work": {
+          "f1": 0.5443786982248521,
+          "precision": 0.5587044534412956,
+          "recall": 0.5307692307692308
+        }
+      },
+      "sample_count": 60,
+      "strict": {
+        "complete_success_rate": 0.03333333333333333,
+        "json_parse_rate": 0.95,
+        "schema_valid_rate": 0.9166666666666666,
+        "truncation_rate": 0.016666666666666666
+      },
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/extraction2659_long_epoch2_validation60_v1/summary_safe_normalization.json",
+        "sha256": "caa20900fa9b770394699b6249d3285fd79d3046f9394b0ebd0c6ff8324c86cf"
+      },
+      "unparseable_sample_count": 3
+    },
+    "held_out_test_read": false,
+    "long_validation24": {
+      "recovered_schema_sample_count": 3,
+      "run_dir": "/root/resume/training/tasks/resume_json_extraction/runs/extraction2659_long_epoch2_validation_long24_v1",
+      "safe": {
+        "basics_field_accuracy": 0.95,
+        "complete_success_rate": 0.0,
+        "education": {
+          "f1": 0.2898550724637681,
+          "precision": 0.3225806451612903,
+          "recall": 0.2631578947368421
+        },
+        "hallucination_rate": 0.48638132295719844,
+        "json_parse_rate": 0.8333333333333334,
+        "schema_valid_rate": 0.8333333333333334,
+        "skills": {
+          "f1": 0.7135678391959799,
+          "precision": 0.6893203883495146,
+          "recall": 0.7395833333333334
+        },
+        "structured_samples_evaluated": 20,
+        "work": {
+          "f1": 0.3682310469314079,
+          "precision": 0.4146341463414634,
+          "recall": 0.33116883116883117
+        }
+      },
+      "sample_count": 24,
+      "strict": {
+        "complete_success_rate": 0.0,
+        "json_parse_rate": 0.8333333333333334,
+        "schema_valid_rate": 0.7083333333333334,
+        "truncation_rate": 0.041666666666666664
+      },
+      "summary_file": {
+        "path": "/root/resume/training/tasks/resume_json_extraction/runs/extraction2659_long_epoch2_validation_long24_v1/summary_safe_normalization.json",
+        "sha256": "c4cdd9a29e528cc3fad662de6cfc4807779804cb4a92cb421161726d93ddbc72"
+      },
+      "unparseable_sample_count": 4
+    },
+    "real_pdf_smoke": {
+      "content_copied_into_release": false,
+      "report_sha256": "f5ebf4b9825835eab203ec52211595020671c7430b612680e473dee71a588f04",
+      "summary": {
+        "json_parse_pages": 2,
+        "pages": 2,
+        "peak_gpu_memory_mb": 9476.93,
+        "raw_schema_pages": 1,
+        "safe_schema_pages": 2,
+        "truncated_pages": 0
+      }
+    }
+  },
+  "known_limitations": [
+    "No Chinese targets exist in the prepared train or validation split.",
+    "Training samples contain one complete resume image rather than page-level continuation images.",
+    "ParsedResume v1 has no projects field.",
+    "A real Chinese two-page PDF produced cross-page identity hallucination and section misclassification."
+  ],
+  "next_contract": "ParsedResume v2 with projects and page-visible-facts-only policy",
+  "prompt_profile": "json_simple",
+  "release_id": "extraction_en_synthetic_v1_candidate",
+  "scope": {
+    "data_domain": "public_synthetic_single_image_resume",
+    "known_out_of_domain": [
+      "chinese_resume",
+      "multi_page_continuation"
+    ],
+    "task": "resume_page_image_to_parsed_resume_v1_json",
+    "training_language": "english"
+  },
+  "status": "baseline_candidate_frozen",
+  "version": 1
+}
