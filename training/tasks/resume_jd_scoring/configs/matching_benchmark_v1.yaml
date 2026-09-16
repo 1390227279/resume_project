@@ -1,0 +1,10 @@
+benchmark_root: /root/resume/data/matching_benchmark
+bge_en_model: /root/resume/models/bge-base-en-v1.5
+device: cpu
+max_length: 512
+batch_size: 8
+bm25:
+  k1: 1.5
+  b: 0.75
+tie_eps: 1.0e-6
+
