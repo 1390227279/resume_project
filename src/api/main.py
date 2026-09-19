@@ -71,6 +71,64 @@ from src.api.task_events import (
     next_event_id,
     stage_name,
 )
+
+
+RADAR_DIMENSION_ORDER = (
+    "technical",
+    "experience",
+    "education",
+    "communication",
+    "leadership",
+    "stability",
+)
+
+
+def _radar_dimension_weights() -> dict[str, float]:
+    """Read six-dimension weights without changing the public score contract.
+
+    The current project has no separate persisted weight file, so all six
+    dimensions default to equal weight. Each value can be overridden through
+    RESUME_RADAR_WEIGHT_<DIMENSION> when the team later fixes official weights.
+    """
+    weights = {}
+    for dimension in RADAR_DIMENSION_ORDER:
+        env_name = f"RESUME_RADAR_WEIGHT_{dimension.upper()}"
+        try:
+            value = float(os.getenv(env_name, "1"))
+        except ValueError:
+            value = 1.0
+        weights[dimension] = value if value >= 0 else 0.0
+    if not any(weights.values()):
+        return {dimension: 1.0 for dimension in RADAR_DIMENSION_ORDER}
+    return weights
+
+
+def _radar_weighted_score(ai_evaluation: dict[str, Any]) -> float:
+    radar = ai_evaluation.get("radar_dimensions") or {}
+    weights = _radar_dimension_weights()
+    total_weight = sum(weights.values())
+    weighted_sum = sum(
+        weights[dimension] * float(radar.get(dimension, 0) or 0)
+        for dimension in RADAR_DIMENSION_ORDER
+    )
+    return weighted_sum / total_weight if total_weight else 0.0
+
+
+def candidate_sort_key(candidate: dict[str, Any]) -> tuple[Any, ...]:
+    """Deterministic ranking: overall, weighted radar, radar vector, ID."""
+    evaluation = candidate.get("ai_evaluation") or {}
+    overall_score = int(evaluation.get("overall_score", 0) or 0)
+    radar = evaluation.get("radar_dimensions") or {}
+    radar_vector = tuple(
+        -int(radar.get(dimension, 0) or 0)
+        for dimension in RADAR_DIMENSION_ORDER
+    )
+    return (
+        -overall_score,
+        -_radar_weighted_score(evaluation),
+        *radar_vector,
+        str(candidate.get("resume_id", "")),
+    )
 from src.api.upload_security import (
     UploadValidationError,
     configured_non_negative_int,
@@ -1122,7 +1180,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             )
 
         # --- 收尾 ---
-        top_candidates.sort(key=lambda x: x["ai_evaluation"].get("overall_score", 0), reverse=True)
+        top_candidates.sort(key=candidate_sort_key)
         summary = candidate_summary(
             len(selected_filenames),
             len(top_candidates),

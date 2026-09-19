@@ -47,6 +47,16 @@ class ModelContractTestCase(unittest.TestCase):
         self.assertIsNone(result.parsed_resume)
         self.assertEqual(result.raw_text, raw_output)
 
+    def test_tail_repair_accepts_complete_resume_prefix(self):
+        raw_output = (
+            '{"basics":{"name":"候选人"},"education":[],"work":[],"skills":['
+        )
+
+        result = normalize_s2_output(raw_output)
+
+        self.assertEqual(result.parse_source, DIRECT_JSON_SOURCE)
+        self.assertEqual(result.parsed_resume["basics"]["name"], "候选人")
+
     def test_unified_s2_payload_accepts_parsed_resume(self):
         result = normalize_s2_output(
             {

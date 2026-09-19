@@ -30,6 +30,11 @@ Return only one JSON object with exactly these top-level fields:
 }
 Use empty strings or empty arrays for missing facts. Never guess missing information.
 Do not return Markdown fences or explanatory text."""
+SHORT_JSON_PROMPT = (
+    "Read this resume image and output only one valid JSON object with exactly "
+    "basics, education, work, and skills. Use empty strings or arrays for missing "
+    "facts. Never guess and never add explanations or Markdown."
+)
 
 
 def _clean_ocr_output(raw_text: str) -> str:
@@ -94,6 +99,25 @@ async def extract_single_page_b64(img_b64: str) -> str:
                 "[OCR 提示词回退] "
                 f"direct_json_valid=False, text_length={len(direct_output)}"
             )
+            short_output = await _generate_ocr(
+                client,
+                img_b64,
+                SHORT_JSON_PROMPT,
+                num_predict=DIRECT_JSON_NUM_PREDICT,
+                model_name=model_name,
+            )
+            logger.info(
+                "[OCR 短 JSON 提示词重试] "
+                f"text_length={len(short_output)}"
+            )
+            short_extraction = normalize_s2_output(short_output)
+            if short_extraction.parsed_resume is not None:
+                return short_output
+
+            logger.warning(
+                "[OCR 短 JSON 重试失败] "
+                f"text_length={len(short_output)}"
+            )
             text_output = await _generate_ocr(
                 client,
                 img_b64,
@@ -106,7 +130,7 @@ async def extract_single_page_b64(img_b64: str) -> str:
                 f"text_length={len(text_output)}"
             )
             if not text_output:
-                raise RuntimeError("DeepSeek-OCR 直接 JSON 与纯文本输出均为空")
+                raise RuntimeError("DeepSeek-OCR 直接 JSON、短 JSON 与纯文本输出均为空")
             return text_output
         except Exception as error:
             logger.error(

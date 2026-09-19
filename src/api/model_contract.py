@@ -50,6 +50,49 @@ def _json_objects(text: str) -> Iterable[dict[str, Any]]:
             yield value
 
 
+def _repair_incomplete_json_object(text: str) -> dict[str, Any] | None:
+    """Close only an unfinished JSON string/container suffix.
+
+    This is deliberately conservative: it never edits the generated prefix,
+    changes keys, or invents content. It only appends the closing quote/brackets
+    needed when generation stopped at the end of a JSON object.
+    """
+    start = text.find("{")
+    if start < 0:
+        return None
+    candidate = text[start:]
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for character in candidate:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character in "{[":
+            stack.append(character)
+        elif character in "}]":
+            expected = "{" if character == "}" else "["
+            if not stack or stack[-1] != expected:
+                return None
+            stack.pop()
+    if not stack and not in_string:
+        return None
+    suffix = ('\\"' if escaped else '"') if in_string else ""
+    suffix += "".join("}" if opener == "{" else "]" for opener in reversed(stack))
+    try:
+        value, _ = json.JSONDecoder().raw_decode(candidate + suffix)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def extract_first_json_object(text: str) -> dict[str, Any] | None:
     return next(iter(_json_objects(text)), None)
 
@@ -58,6 +101,11 @@ def _direct_resume_candidate(value: Any) -> dict[str, Any] | None:
     if isinstance(value, str):
         for candidate in _json_objects(value):
             parsed = _direct_resume_candidate(candidate)
+            if parsed is not None:
+                return parsed
+        repaired = _repair_incomplete_json_object(value)
+        if repaired is not None:
+            parsed = _direct_resume_candidate(repaired)
             if parsed is not None:
                 return parsed
         return None
