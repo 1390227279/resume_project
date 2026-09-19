@@ -62,6 +62,7 @@ Thumbs.db
 training/**/runs/
 training/**/outputs/
 training/**/prepared_data/
+training/**/reports/
 training/**/__pycache__/
 training/**/*.log
 
