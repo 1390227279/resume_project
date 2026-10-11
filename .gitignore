@@ -7,6 +7,7 @@ venv/
 env/
 .env
 .venv
+/.venvs/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -63,8 +64,12 @@ training/**/runs/
 training/**/outputs/
 training/**/prepared_data/
 training/**/reports/
+training/**/evaluations/
 training/**/__pycache__/
 training/**/*.log
+
+# 服务器临时工具副本（正式源码位于 training/**/scripts）
+/server-tools/
 
 # 训练过程产生的大型中间文件
 training/**/*.pt
