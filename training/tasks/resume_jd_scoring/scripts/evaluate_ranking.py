@@ -120,11 +120,13 @@ def average_ranks(
     return [ranks[id(row)] for row in records]
 
 
-def spearman(records: list[dict[str, Any]], eps: float) -> float | None:
+def spearman(
+    records: list[dict[str, Any]], eps: float, gold_key: str = "grade"
+) -> float | None:
     if len(records) < 2 or all(row["score"] is None for row in records):
         return None
     predicted = average_ranks(records, "score", eps)
-    gold = average_ranks(records, "grade", 0.0)
+    gold = average_ranks(records, gold_key, 0.0)
     mean_predicted = mean(predicted)
     mean_gold = mean(gold)
     numerator = sum(
@@ -142,18 +144,20 @@ def spearman(records: list[dict[str, Any]], eps: float) -> float | None:
     return numerator / (denominator_left * denominator_right)
 
 
-def pairwise_accuracy(records: list[dict[str, Any]], eps: float) -> tuple[float | None, int, int]:
+def pairwise_accuracy(
+    records: list[dict[str, Any]], eps: float, gold_key: str = "grade"
+) -> tuple[float | None, int, int]:
     total = 0
     correct = 0
     for left, right in itertools.combinations(records, 2):
-        if left["grade"] == right["grade"]:
+        if left[gold_key] == right[gold_key]:
             continue
         total += 1
         left_score = left["score"] if left["score"] is not None else float("-inf")
         right_score = right["score"] if right["score"] is not None else float("-inf")
         if abs(left_score - right_score) <= eps:
             continue
-        if (left["grade"] - right["grade"]) * (left_score - right_score) > 0:
+        if (left[gold_key] - right[gold_key]) * (left_score - right_score) > 0:
             correct += 1
     return (correct / total if total else None, correct, total)
 
@@ -203,14 +207,16 @@ def main() -> int:
         label = label_map[(pair["jd_id"], pair["resume_id"], pair["pair_id"])]
         try:
             grade = int(label["match_level"])
+            target_score = float(label["overall_score"])
         except ValueError as exc:
-            raise RuntimeError(f"invalid match_level for {key}") from exc
+            raise RuntimeError(f"invalid match_level/overall_score for {key}") from exc
         prediction = prediction_map[key]
         records_by_jd[pair["jd_id"]].append(
             {
                 "jd_id": pair["jd_id"],
                 "resume_id": pair["resume_id"],
                 "grade": grade,
+                "target_score": target_score,
                 "score": score_value(prediction),
                 "status": prediction.get("status", ""),
             }
@@ -219,6 +225,9 @@ def main() -> int:
     per_jd: dict[str, Any] = {}
     for jd_id, records in sorted(records_by_jd.items()):
         pairwise, correct, total = pairwise_accuracy(records, args.tie_eps)
+        score_pairwise, score_correct, score_total = pairwise_accuracy(
+            records, args.tie_eps, "target_score"
+        )
         per_jd[jd_id] = {
             "candidate_count": len(records),
             "valid_score_count": sum(row["score"] is not None for row in records),
@@ -230,6 +239,10 @@ def main() -> int:
             "pairwise_accuracy": pairwise,
             "pairwise_correct": correct,
             "pairwise_total": total,
+            "target_score_spearman": spearman(records, args.tie_eps, "target_score"),
+            "target_score_pairwise_accuracy": score_pairwise,
+            "target_score_pairwise_correct": score_correct,
+            "target_score_pairwise_total": score_total,
         }
 
     def macro(metric: str) -> float | None:
@@ -259,6 +272,8 @@ def main() -> int:
             "ndcg": macro_ndcg,
             "spearman": macro("spearman"),
             "pairwise_accuracy": macro("pairwise_accuracy"),
+            "target_score_spearman": macro("target_score_spearman"),
+            "target_score_pairwise_accuracy": macro("target_score_pairwise_accuracy"),
         },
         "direction": "higher_is_better",
         "predicted_grade_metrics": {
@@ -279,4 +294,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

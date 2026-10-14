@@ -193,13 +193,22 @@ def model_metrics(labels: list[dict], predictions: list[dict]) -> dict:
     per_jd = {}
     for jd_id, records in sorted(groups.items()):
         gold = [row[0] for row in records]
+        target_scores = [row[1] for row in records]
         scores = [float(row[2]["model_score"]) if row[2].get("model_score") is not None else -1.0 for row in records]
         strict = [float(row[2]["model_score"]) if row[2].get("schema_valid") and row[2].get("model_score") is not None else -1.0 for row in records]
         per_jd[jd_id] = {"score_ranking": core_eval.ranking_metrics(gold, scores),
-                         "strict_schema_ranking": core_eval.ranking_metrics(gold, strict)}
+                         "strict_schema_ranking": core_eval.ranking_metrics(gold, strict),
+                         "target_score_ranking": {
+                             "spearman": core_eval.spearman(target_scores, scores),
+                             "pairwise_accuracy": core_eval.pairwise_accuracy(target_scores, scores),
+                         }}
     macro = {variant: {metric: sum(per_jd[jd][variant][metric] for jd in per_jd) / len(per_jd)
                        for metric in ("ndcg_at_5", "spearman", "pairwise_accuracy")}
              for variant in ("score_ranking", "strict_schema_ranking")}
+    macro["target_score_ranking"] = {
+        metric: sum(per_jd[jd]["target_score_ranking"][metric] for jd in per_jd) / len(per_jd)
+        for metric in ("spearman", "pairwise_accuracy")
+    }
     count = len(predictions)
     return {
         "json_parse_rate": sum(bool(row.get("json_parseable")) for row in predictions) / count,

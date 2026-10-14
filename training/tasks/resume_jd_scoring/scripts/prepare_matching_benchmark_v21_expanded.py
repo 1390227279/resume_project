@@ -107,13 +107,18 @@ def materialize_compat(
             "jd_id": jd_id,
             "resume_id": resume_id,
             "match_level": str(label_map[pair_id]["derived"]["predicted_grade"]),
+            "overall_score": str(label_map[pair_id]["target"]["ai_evaluation"]["overall_score"]),
         })
     if len(resumes) != expected_resumes or len(jds) != 20:
         raise RuntimeError(f"compatibility tree expected {expected_resumes} resumes and 20 JDs")
     write_csv(output / "manifests/resume_manifest.csv", list(next(iter(resumes.values())).keys()), list(resumes.values()))
     write_csv(output / "manifests/jd_manifest.csv", ["jd_id", "source_file"], list(jds.values()))
     write_csv(output / "manifests/pair_manifest.csv", ["pair_id", "jd_id", "resume_id"], pair_rows)
-    write_csv(output / "labels/matching_labels.csv", ["pair_id", "jd_id", "resume_id", "match_level"], label_rows)
+    write_csv(
+        output / "labels/matching_labels.csv",
+        ["pair_id", "jd_id", "resume_id", "match_level", "overall_score"],
+        label_rows,
+    )
 
 
 def prepare(args: argparse.Namespace) -> None:
