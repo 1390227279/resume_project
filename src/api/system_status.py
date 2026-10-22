@@ -6,8 +6,8 @@ import httpx
 from src.stage2_vision.runtime_config import configured_ocr_model
 
 
-S2_OPENAPI_URL = "http://127.0.0.1:8002/openapi.json"
-S3_OPENAPI_URL = "http://127.0.0.1:8001/openapi.json"
+S2_OPENAPI_URL = "http://127.0.0.1:8002/health"
+S3_OPENAPI_URL = "http://127.0.0.1:8001/health"
 OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
 HEALTH_TIMEOUT_SECONDS = 2.0
 
@@ -37,19 +37,15 @@ def _ollama_has_model(data: dict[str, Any] | None, model_name: str) -> bool:
 async def collect_service_status(recall_ready: bool) -> dict[str, str]:
     timeout = httpx.Timeout(HEALTH_TIMEOUT_SECONDS)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        s2_openapi, s3_openapi, ollama_tags = await asyncio.gather(
+        s2_openapi, s3_openapi = await asyncio.gather(
             _get_json(client, S2_OPENAPI_URL),
             _get_json(client, S3_OPENAPI_URL),
-            _get_json(client, OLLAMA_TAGS_URL),
         )
 
-    ocr_ready = s2_openapi is not None and _ollama_has_model(
-        ollama_tags,
-        configured_ocr_model(),
-    )
+    ocr_ready = bool(s2_openapi and s2_openapi.get("ready") and s2_openapi.get("adapter"))
     return {
         "gateway": "up",
         "recall": "up" if recall_ready else "down",
         "ocr": "up" if ocr_ready else "down",
-        "decision": "up" if s3_openapi is not None else "down",
+        "decision": "up" if s3_openapi and s3_openapi.get("ready") and s3_openapi.get("adapter") else "down",
     }

@@ -118,8 +118,8 @@ stop_owned_pid() {
 
 STOP_FAILED=false
 stop_owned_pid "主网关 API" "$PID_DIR/gateway.pid" "src.api.main:app" || STOP_FAILED=true
-stop_owned_pid "Stage 2 视觉引擎" "$PID_DIR/s2_vision.pid" "src/stage2_vision/vlm_server.py" || STOP_FAILED=true
-stop_owned_pid "Stage 3 决策大脑" "$PID_DIR/s3_decision.pid" "src/stage3_decision/decision_agent.py" || STOP_FAILED=true
+stop_owned_pid "Stage 2 视觉引擎" "$PID_DIR/s2_vision.pid" "src.stage2_vision.vlm_server" || STOP_FAILED=true
+stop_owned_pid "Stage 3 决策大脑" "$PID_DIR/s3_decision.pid" "src.stage3_decision.decision_agent" || STOP_FAILED=true
 
 # ── Ollama 是共享基础服务，本脚本始终保持其运行 ───────────
 echo ""

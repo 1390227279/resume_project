@@ -66,6 +66,7 @@ def _candidate() -> dict[str, Any]:
             "education": [],
             "work": [],
             "skills": [{"name": "Python", "keywords": ["FastAPI"]}],
+            "projects": [{"name":"Example API", "description":"Built a Python API with FastAPI.", "startDate":"2025", "endDate":"2026", "keywords":["Python"]}],
         },
         "ai_evaluation": {
             "overall_score": 82,
@@ -77,9 +78,9 @@ def _candidate() -> dict[str, Any]:
                 "leadership": 78,
                 "stability": 88,
             },
-            "pros": ["技术栈匹配"],
+            "pros": ["Relevant Python and FastAPI experience."],
             "cons": [],
-            "advice": "建议进行技术面试。",
+            "advice": "Provide more evidence of production deployment experience.",
         },
     }
 
@@ -167,8 +168,8 @@ async def get_system_capabilities(request: Request):
             "max_file_size_mb": 10,
             "max_files_per_batch": 20,
             "target_count_min": 1,
-            "target_count_max": 50,
-            "task_timeout_seconds": 900,
+            "target_count_max": 25,
+            "task_timeout_seconds": 14400,
             "max_concurrent_tasks": 1,
             "max_queued_tasks": 10,
             "session_ttl_seconds": 1800,
@@ -390,6 +391,8 @@ async def stream_task_progress(task_id: str, request: Request):
                 "recalled_count": 1,
                 "succeeded_count": 1,
                 "failed_count": 0,
+                "initial_count":1, "survived_count":1, "scored_count":1,
+                "requested_count":task["request"]["target_count"], "displayed_count":1,
             },
             candidate_errors=[],
         )

@@ -107,6 +107,7 @@ def parsed_resume() -> dict:
         "education": [],
         "work": [],
         "skills": [],
+        "projects": [],
     }
 
 
@@ -193,7 +194,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["data"]["max_file_size_mb"], 10)
         self.assertEqual(body["data"]["max_files_per_batch"], 20)
-        self.assertEqual(body["data"]["task_timeout_seconds"], 900)
+        self.assertEqual(body["data"]["task_timeout_seconds"], 14400)
         self.assertEqual(body["data"]["max_concurrent_tasks"], 1)
         self.assertEqual(body["data"]["max_queued_tasks"], 10)
         self.assertEqual(body["data"]["session_ttl_seconds"], 1800)
@@ -337,7 +338,7 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             gateway.ACTIVE_TASKS[f"TASK_FULL_{index}"] = {
                 "status": "queued",
                 "is_done": False,
-                "session_id": TEST_SESSION_ID,
+                "session_id": "OTHER_SESSION",
             }
 
         response = await gateway.submit_task(
@@ -961,6 +962,72 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task["error"]["retryable"])
         self.assertEqual(task["candidate_summary"]["failed_count"], 1)
 
+
+class IntegrationGatewayTests(GatewayContractTestCase):
+    async def test_extraction_reused_without_repeating_ocr(self):
+        rid = "RESUME_CACHE.pdf"
+        gateway.EXTRACTION_CACHE.clear()
+        gateway.RESUME_SESSION_OWNERS[rid] = TEST_SESSION_ID
+        gateway.RESUME_FILE_HASHES[rid] = "synthetic-content"
+        gateway.S1Engine.extractor = Mock()
+        gateway.S1Engine.extractor.extract_text.return_value = "Visible native resume text"
+        extraction = gateway.S2ExtractionResult(parse_source="deepseek_direct_json",parsed_resume=parsed_resume())
+        with patch.object(gateway,"render_document"), patch.object(gateway.AIModelClient,"call_vision_service",AsyncMock(return_value=extraction)) as vision:
+            first = await gateway.extract_recalled_resume(rid)
+            second = await gateway.extract_recalled_resume(rid)
+        self.assertEqual(first["parsed_resume"],second["parsed_resume"])
+        self.assertEqual(vision.await_count,1)
+        gateway.EXTRACTION_CACHE.clear()
+
+    async def test_full_recall_and_final_slice(self):
+        self.prepare_pipeline([f"R{i}" for i in range(40)])
+        for i in range(5):
+            rid = f"SCAN{i}"
+            gateway.OCR_BYPASS_RESUME_IDS.add(rid)
+            gateway.RESUME_SESSION_OWNERS[rid] = TEST_SESSION_ID
+        task_id, task = gateway.create_task_record("Engineer", 5, session_id=TEST_SESSION_ID)
+        gateway.RESUME_SESSION_OWNERS["NEW_AFTER_SUBMISSION"] = TEST_SESSION_ID
+        async def extract(rid): return extraction_item(rid)
+        gateway.AIModelClient.call_decision_service = AsyncMock(return_value={
+            "parsed_resume":parsed_resume(), "ai_evaluation":ai_evaluation()})
+        with patch.object(gateway.os.path,"isfile",return_value=True), patch.object(gateway,"extract_recalled_resume",AsyncMock(side_effect=extract)) as extractor:
+            await gateway.pipeline_worker(task_id,"Engineer",5)
+        self.assertEqual(task["status"],"succeeded")
+        self.assertEqual(extractor.await_count,30)
+        self.assertEqual(len(task["results"]),5)
+        self.assertEqual(task["candidate_summary"]["scored_count"],30)
+        self.assertEqual(task["candidate_summary"]["initial_count"],45)
+        self.assertNotIn("NEW_AFTER_SUBMISSION", [call.args[0] for call in extractor.await_args_list])
+        self.assertEqual([x["rank"] for x in task["results"]],[1]*5)
+
+    async def test_duplicate_session_submission(self):
+        gateway.create_task_record("Engineer",5,session_id=TEST_SESSION_ID)
+        response = await gateway.submit_task(TaskSubmitRequest(jd_text="Engineer"),BackgroundTasks(),make_request("/api/v1/task/submit"))
+        self.assertEqual(response.status_code,409)
+
+    async def test_original_pdf_requires_session_ownership(self):
+        rid = "RESUME_INTEGRATION.pdf"
+        gateway.RESUME_SESSION_OWNERS[rid] = TEST_SESSION_ID
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory,rid)
+            with open(path,"wb") as stream: stream.write(b"%PDF-1.4")
+            with patch.object(gateway,"RAW_RESUME_DIR",directory):
+                response = await gateway.view_original_pdf(rid,make_request("/pdf"))
+                self.assertEqual(response.path,path)
+                self.assertEqual(response.headers["cache-control"],"no-store")
+                with self.assertRaises(gateway.HTTPException):
+                    await gateway.view_original_pdf(rid,make_request("/pdf",session_id=""))
+
+    async def test_expiry_finishes_current_call_before_stopping(self):
+        self.prepare_pipeline(["R0","R1"])
+        task_id, task = gateway.create_task_record("Engineer",5,session_id=TEST_SESSION_ID)
+        async def extract(rid):
+            task["stop_requested"] = True
+            return extraction_item(rid)
+        with patch.object(gateway,"extract_recalled_resume",AsyncMock(side_effect=extract)) as extractor:
+            await gateway.run_pipeline_controlled(task_id,"Engineer",5)
+        self.assertEqual(task["status"],"cancelled")
+        self.assertEqual(extractor.await_count,1)
 
 if __name__ == "__main__":
     unittest.main()

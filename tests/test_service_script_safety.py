@@ -8,7 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 class ServiceScriptSafetyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.start_script = (PROJECT_ROOT / "scripts" / "start_all.sh").read_text(
+        cls.start_script = (PROJECT_ROOT / "scripts" / "start_integrated.sh").read_text(
             encoding="utf-8"
         )
         cls.stop_script = (
@@ -17,16 +17,16 @@ class ServiceScriptSafetyTests(unittest.TestCase):
 
     def test_start_never_kills_an_existing_port_owner(self):
         self.assertNotIn("fuser -k", self.start_script)
-        self.assertIn("本脚本不会结束该进程", self.start_script)
+        self.assertIn("端口${port}已占用", self.start_script)
 
     def test_start_refuses_to_compete_for_gpu_memory(self):
-        self.assertIn("--query-compute-apps=pid,process_name,used_memory", self.start_script)
-        self.assertIn("本脚本不会启动模型", self.start_script)
+        self.assertIn("--query-compute-apps=gpu_uuid", self.start_script)
+        self.assertIn("选定GPU已有计算任务", self.start_script)
 
     def test_start_waits_for_each_service_readiness(self):
-        self.assertIn("wait_http_200", self.start_script)
-        self.assertIn("8001/openapi.json", self.start_script)
-        self.assertIn("8002/openapi.json", self.start_script)
+        self.assertIn("wait_ready", self.start_script)
+        self.assertIn("8001/health", self.start_script)
+        self.assertIn("8002/health", self.start_script)
         self.assertIn("8000/api/v1/system/health", self.start_script)
 
     def test_stop_only_accepts_owned_project_processes(self):

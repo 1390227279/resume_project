@@ -139,6 +139,8 @@ def candidate_summary(
         "recalled_count": recalled_count,
         "succeeded_count": succeeded_count,
         "failed_count": len(failures),
+        "scored_count": succeeded_count,
+        "processed_count": succeeded_count + len(failures),
     }
 
 
@@ -153,11 +155,11 @@ def aggregate_candidate_error(
     if retryable_errors:
         return {
             "type": retryable_errors[0].get("type", "MODEL_SERVICE_UNAVAILABLE"),
-            "message": "所有候选人处理失败",
+            "message": f"本次未获得有效评分，{len(failures)}份简历处理失败",
             "retryable": True,
         }
     return {
         "type": "INTERNAL_ERROR",
-        "message": "所有候选人处理失败",
+        "message": f"本次未获得有效评分，{len(failures)}份简历处理失败",
         "retryable": False,
     }

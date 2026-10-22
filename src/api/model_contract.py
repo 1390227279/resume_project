@@ -10,7 +10,7 @@ from src.api.schemas import AIEvaluationSchema, ParsedResumeSchema
 
 DIRECT_JSON_SOURCE = "deepseek_direct_json"
 QWEN_FALLBACK_SOURCE = "qwen_fallback"
-PARSED_RESUME_FIELDS = {"basics", "education", "work", "skills"}
+PARSED_RESUME_FIELDS = {"basics", "education", "work", "projects", "skills"}
 AI_EVALUATION_FIELDS = {
     "overall_score",
     "radar_dimensions",
@@ -35,6 +35,7 @@ class S2ExtractionResult:
     parse_source: str
     raw_text: str = ""
     parsed_resume: dict[str, Any] | None = None
+    extraction_source: str = ""
 
 
 def _json_objects(text: str) -> Iterable[dict[str, Any]]:
@@ -116,7 +117,8 @@ def _direct_resume_candidate(value: Any) -> dict[str, Any] | None:
     candidate = value.get("parsed_resume", value)
     if not isinstance(candidate, dict):
         return None
-    if not PARSED_RESUME_FIELDS.issubset(candidate):
+    # Legacy four-section payloads may safely receive an empty projects array.
+    if not (PARSED_RESUME_FIELDS - {"projects"}).issubset(candidate):
         return None
 
     try:
@@ -132,6 +134,7 @@ def normalize_s2_output(data: Any) -> S2ExtractionResult:
         return S2ExtractionResult(
             parse_source=DIRECT_JSON_SOURCE,
             parsed_resume=direct_resume,
+            extraction_source=str(data.get("extraction_source", "v3")) if isinstance(data, dict) else "v3",
         )
 
     if isinstance(data, dict):
@@ -148,6 +151,7 @@ def normalize_s2_output(data: Any) -> S2ExtractionResult:
     return S2ExtractionResult(
         parse_source=QWEN_FALLBACK_SOURCE,
         raw_text=raw_text,
+        extraction_source=str(data.get("extraction_source", "raw_text")) if isinstance(data, dict) else "raw_text",
     )
 
 
@@ -164,6 +168,15 @@ def validate_ai_evaluation_output(value: Any) -> dict[str, Any]:
     radar = value.get("radar_dimensions")
     if not isinstance(radar, dict) or not RADAR_DIMENSION_FIELDS.issubset(radar):
         raise ValueError("模型输出缺少完整雷达维度")
+    for score in [value["overall_score"], *radar.values()]:
+        if type(score) is not int or not 0 <= score <= 100:
+            raise ValueError("评分必须是0至100的整数")
+    for key in ("pros", "cons"):
+        items = value[key]
+        if not isinstance(items, list) or len(items) > 3 or any(not isinstance(x, str) for x in items):
+            raise ValueError("优势与缺口必须为最多3条文本")
+    if not isinstance(value["advice"], str):
+        raise ValueError("建议必须为文本")
     return AIEvaluationSchema.model_validate(value).model_dump()
 
 
@@ -182,6 +195,7 @@ def normalize_qwen_fallback_output(value: Any) -> dict[str, Any]:
         raise ValueError("Qwen 输出不包含可识别的评价字段")
 
     normalized_resume = _normalize_qwen_resume(raw_resume)
+    # Legacy migration helper only. Production service uses strict validation directly.
     normalized_evaluation = _normalize_qwen_evaluation(raw_evaluation)
 
     try:
@@ -299,6 +313,7 @@ def _normalize_qwen_resume(value: dict[str, Any]) -> dict[str, Any]:
         "education": education,
         "work": work,
         "skills": skills,
+        "projects": value.get("projects", []),
     }
 
 
@@ -340,7 +355,7 @@ def bound_fallback_text(
 def merge_parsed_resumes(resumes: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """稳定合并多页或多条带的合法 ParsedResume 片段。"""
     merged = ParsedResumeSchema().model_dump()
-    seen_items = {"education": set(), "work": set(), "skills": set()}
+    seen_items = {field: set() for field in ("education", "work", "projects", "skills")}
 
     for raw_resume in resumes:
         resume = ParsedResumeSchema.model_validate(raw_resume).model_dump()
@@ -348,7 +363,7 @@ def merge_parsed_resumes(resumes: Iterable[dict[str, Any]]) -> dict[str, Any]:
             if value and not merged["basics"][field]:
                 merged["basics"][field] = value
 
-        for field in ("education", "work", "skills"):
+        for field in ("education", "work", "projects", "skills"):
             for item in resume[field]:
                 identity = json.dumps(item, ensure_ascii=False, sort_keys=True)
                 if identity not in seen_items[field]:

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 # ==========================================
 class TaskSubmitRequest(BaseModel):
     jd_text: str = Field(..., description="HR 输入的岗位需求 (JD)")
-    target_count: int = Field(10, description="期望最终输出候选人数量", ge=1, le=50)
+    target_count: int = Field(5, description="最终展示人数", ge=1, le=25)
 
     @field_validator("jd_text")
     @classmethod
@@ -44,11 +44,19 @@ class SkillModel(BaseModel):
     name: str = Field(default="")
     keywords: List[str] = Field(default_factory=list)
 
+class ProjectModel(BaseModel):
+    name: str = ""
+    description: str = ""
+    startDate: str = ""
+    endDate: str = ""
+    keywords: List[str] = Field(default_factory=list)
+
 class ParsedResumeSchema(BaseModel):
     basics: BasicsModel = Field(default_factory=BasicsModel)
     work: List[WorkModel] = Field(default_factory=list)
     education: List[EducationModel] = Field(default_factory=list)
     skills: List[SkillModel] = Field(default_factory=list)
+    projects: List[ProjectModel] = Field(default_factory=list)
 
 # ==========================================
 # 3. 主观逻辑评估模型 (S3 Qwen 输出规范)
@@ -77,3 +85,7 @@ class CandidateData(BaseModel):
     parse_source: Literal["deepseek_direct_json", "qwen_fallback"]
     ai_evaluation: AIEvaluationSchema
     parsed_resume: ParsedResumeSchema
+    rank: int = 0
+    scoring_source: Literal["lora", "base_fallback"] = "lora"
+    extraction_source: str = ""
+    fallback_reason: str = ""

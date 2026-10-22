@@ -9,7 +9,7 @@ import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request, UploadFile, File
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing import Dict, Any
@@ -40,6 +40,7 @@ from src.api.model_contract import (
     combine_s2_results,
 )
 from src.api.schemas import TaskSubmitRequest, CandidateData
+from src.api.document_image import render_document
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
 from src.api.source_filename_store import (
     load_source_filename_map,
@@ -151,6 +152,8 @@ RESUME_FILE_HASHES: Dict[str, str] = {}
 RESUME_SESSION_OWNERS: Dict[str, str] = {}
 PENDING_UPLOAD_HASHES: Dict[tuple[str, str], str] = {}
 S1_ENGINE_LOCK = asyncio.Lock()
+EXTRACTION_CACHE: dict[tuple[str, str, str], dict] = {}
+EXTRACTION_CONFIG_VERSION = "v3-longimage-3072-20261022"
 UPLOAD_STATE_LOCK = asyncio.Lock()
 SESSION_CLEANUP_TASK: asyncio.Task | None = None
 SESSION_HEADER = "X-Resume-Session-ID"
@@ -165,7 +168,7 @@ SESSION_STATE_PATH = os.path.join(VECTOR_DB_DIR, "session_state.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
-TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=900)
+TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=14400)
 MAX_CONCURRENT_TASKS = max(
     configured_non_negative_int("RESUME_MAX_CONCURRENT_TASKS", default=1),
     1,
@@ -355,7 +358,7 @@ def create_session_record() -> tuple[str, dict[str, Any]]:
 
 def touch_session(session_id: str, *, persist: bool = False) -> bool:
     session = ACTIVE_SESSIONS.get(session_id)
-    if session is None:
+    if session is None or session.get("closing"):
         return False
     cleanup_was_scheduled = session.get("cleanup_after") is not None
     session["last_seen"] = time.time()
@@ -401,6 +404,14 @@ async def cleanup_session(session_id: str) -> bool:
     if session is None:
         return True
 
+    session["closing"] = True
+    for task in ACTIVE_TASKS.values():
+        if task.get("session_id") == session_id and not task.get("is_done"):
+            task["stop_requested"] = True
+            job_id = task.get("active_resume_id")
+            if job_id:
+                await AIModelClient.cancel_inference(job_id)
+
     has_active_batch = any(
         batch.get("session_id") == session_id
         and batch.get("status") in {"queued", "running"}
@@ -417,10 +428,9 @@ async def cleanup_session(session_id: str) -> bool:
         for task_id, running_task in ACTIVE_PIPELINE_TASKS.items()
         if ACTIVE_TASKS.get(task_id, {}).get("session_id") == session_id
     ]
-    for running_task in running_tasks:
-        running_task.cancel()
     if running_tasks:
-        await asyncio.gather(*running_tasks, return_exceptions=True)
+        # Mark stop intent, let the current HTTP inference finish before removing files.
+        return False
 
     resume_ids = sorted(
         resume_id
@@ -518,6 +528,8 @@ async def cleanup_session(session_id: str) -> bool:
     ]:
         PENDING_UPLOAD_HASHES.pop(pending_key, None)
     ACTIVE_SESSIONS.pop(session_id, None)
+    for key in [key for key in EXTRACTION_CACHE if key[0] == session_id]:
+        EXTRACTION_CACHE.pop(key, None)
     persist_runtime_state()
     persist_session_state()
     logger.info(f"[会话数据已清理] session_id={session_id}")
@@ -765,7 +777,7 @@ async def get_system_capabilities(request: Request):
             "max_file_size_mb": MAX_FILE_SIZE_MB,
             "max_files_per_batch": MAX_FILES_PER_BATCH,
             "target_count_min": 1,
-            "target_count_max": 50,
+            "target_count_max": 25,
             "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
             "max_concurrent_tasks": MAX_CONCURRENT_TASKS,
             "max_queued_tasks": MAX_QUEUED_TASKS,
@@ -838,106 +850,35 @@ async def release_browser_session(session_id: str, request: Request):
 
 
 async def extract_recalled_resume(filename: str) -> dict[str, Any]:
+    owner = RESUME_SESSION_OWNERS.get(filename, "")
+    key = (owner, RESUME_FILE_HASHES.get(filename, filename), EXTRACTION_CONFIG_VERSION)
+    if key in EXTRACTION_CACHE:
+        return dict(EXTRACTION_CACHE[key], resume_id=filename,
+                    source_filename=RESUME_SOURCE_FILENAMES.get(filename, filename))
     pdf_path = os.path.join(RAW_RESUME_DIR, filename)
-    if not os.path.exists(pdf_path):
-        raise FileNotFoundError("召回的简历文件不存在")
+    native = S1Engine.extractor.extract_text(pdf_path)
+    with tempfile.TemporaryDirectory(prefix="resume-document-") as directory:
+        image_path = os.path.join(directory, "document.png")
+        render_document(pdf_path, image_path)
+        try:
+            extraction = await AIModelClient.call_vision_service(image_path, job_id=filename)
+        except AIModelServiceError:
+            if not native.strip():
+                raise
+            extraction = S2ExtractionResult(parse_source=QWEN_FALLBACK_SOURCE, raw_text=native)
+    if extraction.parsed_resume is None and not extraction.raw_text.strip():
+        raise AIModelServiceError("未识别到有效简历内容", retryable=False)
+    value = {"resume_id": filename, "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
+             "raw_text": extraction.raw_text, "parsed_resume": extraction.parsed_resume,
+             "parse_source": extraction.parse_source, "extraction_source": extraction.extraction_source}
+    EXTRACTION_CACHE[key] = value
+    return dict(value)
 
-    native_pdf_text = S1Engine.extractor.extract_text(pdf_path)
 
-    img_uuid = uuid.uuid4().hex[:8]
-    resume_parts = []
-    with fitz.open(pdf_path) as doc:
-        max_pages = min(len(doc), 3)
-        for page_num in range(max_pages):
-            page = doc.load_page(page_num)
-            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            h, w = pix.height, pix.width
+def require_task_active(task: dict) -> None:
+    if task.get("stop_requested"):
+        raise asyncio.CancelledError()
 
-            page_dict = page.get_text("dict")
-            scale_y = h / page.rect.height
-            regions = ocr_page_regions(h, OCR_PAGE_MODE)
-
-            for region_index, (y0, y1) in enumerate(regions):
-                page_image = img if y0 == 0 and y1 == h else img.crop((0, y0, w, y1))
-                image_name = (
-                    f"{img_uuid}_p{page_num}_r{region_index}_{filename}.jpg"
-                )
-                image_path = os.path.join(tempfile.gettempdir(), image_name)
-                page_image.save(image_path, "JPEG", quality=92)
-
-                ocr_failed = False
-                try:
-                    extraction = await AIModelClient.call_vision_service(image_path)
-                except AIModelServiceError as error:
-                    ocr_failed = True
-                    logger.warning(
-                        f"[P{page_num}R{region_index}] OCR 请求失败，"
-                        f"使用 PDF 文本层兜底: error_type={error.error_type}"
-                    )
-                    extraction = S2ExtractionResult(
-                        parse_source=QWEN_FALLBACK_SOURCE,
-                        raw_text="",
-                    )
-                finally:
-                    if os.path.exists(image_path):
-                        os.remove(image_path)
-
-                if (
-                    extraction.parsed_resume is None
-                    and (
-                        ocr_failed
-                        or len(extraction.raw_text.strip()) < 20
-                    )
-                ):
-                    logger.info(
-                        f"[P{page_num}R{region_index}] OCR 文本过短, "
-                        "PyMuPDF 精准兜底"
-                    )
-                    y0_pdf = y0 / scale_y
-                    y1_pdf = y1 / scale_y
-                    extraction = pdf_strip_fallback(
-                        page_dict,
-                        y0_pdf,
-                        y1_pdf,
-                    )
-                elif extraction.parsed_resume is not None:
-                    logger.info(
-                        f"[P{page_num}R{region_index}] 直接 JSON 校验通过"
-                    )
-                else:
-                    logger.info(
-                        f"[P{page_num}R{region_index}] OCR 文本完成 "
-                        f"(text_length={len(extraction.raw_text)})"
-                    )
-
-                resume_parts.append(extraction)
-
-    combined = combine_s2_results(resume_parts)
-    ocr_text_length = len(combined.raw_text)
-    combined = prefer_native_pdf_text(combined, native_pdf_text)
-    if combined.raw_text == native_pdf_text.strip() and ocr_text_length != len(
-        combined.raw_text
-    ):
-        logger.info(
-            "[PDF 文本层兜底] "
-            f"native_text_length={len(combined.raw_text)}, "
-            f"ocr_text_length={ocr_text_length}"
-        )
-    if combined.parsed_resume is None and not combined.raw_text.strip():
-        raise AIModelServiceError(
-            "OCR 未能识别简历内容",
-            error_type="MODEL_INVALID_RESPONSE",
-            retryable=False,
-        )
-
-    return {
-        "resume_id": filename,
-        "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
-        "raw_text": combined.raw_text,
-        "parsed_resume": combined.parsed_resume,
-        "parse_source": combined.parse_source,
-    }
 
 async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     task = ACTIVE_TASKS[task_id]
@@ -946,6 +887,8 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
     update_task_record(task_id, status="running")
     
     try:
+        require_task_active(task)
+        snapshot = set(task.get("request", {}).get("resume_ids", RESUME_SESSION_OWNERS))
         # --- 漏斗 1: 极速召回 ---
         update_task_record(
             task_id,
@@ -961,7 +904,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 {
                     resume_id
                     for resume_id in all_indexed_resume_ids
-                    if RESUME_SESSION_OWNERS.get(resume_id) == session_id
+                    if RESUME_SESSION_OWNERS.get(resume_id) == session_id and resume_id in snapshot
                 }
                 if session_id
                 else all_indexed_resume_ids
@@ -976,7 +919,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 search_results = S1Engine.faiss_engine.search(
                     jd_vector_np,
                     top_k=max(
-                        target_count,
+                        25,
                         len(
                             getattr(
                                 S1Engine.faiss_engine,
@@ -993,15 +936,15 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         if RESUME_SESSION_OWNERS.get(
                             result.get("resume_id", "")
                         )
-                        == session_id
-                    ][:target_count]
+                        == session_id and result.get("resume_id") in snapshot
+                    ][:25]
             else:
                 search_results = []
             bypass_filenames = sorted(
                 resume_id
                 for resume_id in OCR_BYPASS_RESUME_IDS
                 if (
-                    os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))
+                    resume_id in snapshot and os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))
                     and (
                         not session_id
                         or RESUME_SESSION_OWNERS.get(resume_id)
@@ -1013,7 +956,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         recalled_filenames = [res["resume_id"] for res in search_results]
         selected_filenames = list(
             dict.fromkeys(recalled_filenames + bypass_filenames)
-        )[:target_count]
+        )
         initial_resume_ids = indexed_resume_ids | set(bypass_filenames)
         update_task_record(
             task_id,
@@ -1021,6 +964,8 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 "initial_count": len(initial_resume_ids),
                 "survived_count": len(selected_filenames),
                 "ocr_bypass_count": len(bypass_filenames),
+                "text_recalled_count": len(recalled_filenames),
+                "requested_count": target_count,
             },
         )
         
@@ -1039,6 +984,8 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         parsed_results = []
         candidate_failures = []
         for idx, filename in enumerate(selected_filenames):
+            require_task_active(task)
+            task["active_resume_id"] = filename
             source_filename = RESUME_SOURCE_FILENAMES.get(filename, filename)
             try:
                 parsed_results.append(await extract_recalled_resume(filename))
@@ -1058,6 +1005,9 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             finally:
                 update_task_record(
                     task_id,
+                    pool_stats={**task.get("pool_stats", {}), "ocr_completed_count":idx+1,
+                                "processed_count":len(candidate_failures), "scored_count":0,
+                                "failed_count":len(candidate_failures)},
                     progress=scaled_progress(
                         25,
                         45,
@@ -1070,11 +1020,11 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             aggregate_error = aggregate_candidate_error(candidate_failures)
             update_task_record(
                 task_id,
-                candidate_summary=candidate_summary(
+                candidate_summary={**task.get("pool_stats", {}), **candidate_summary(
                     len(selected_filenames),
                     0,
                     candidate_failures,
-                ),
+                ), "displayed_count":0},
                 candidate_errors=candidate_failures,
             )
             raise AIModelServiceError(
@@ -1092,15 +1042,18 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
         )
 
         async def evaluate_one(item):
+            require_task_active(task)
             s3_output = await AIModelClient.call_decision_service(
                 jd_text,
                 item["raw_text"],
                 parsed_resume=item["parsed_resume"],
+                job_id=item["resume_id"],
             )
             return item, s3_output
 
         # Qwen 只有一份模型实例。串行评估可避免多个 generate 同时抢占显存。
         for idx, item in enumerate(parsed_results):
+            task["active_resume_id"] = item["resume_id"]
             try:
                 result_item, s3_output = await evaluate_one(item)
             except Exception as error:
@@ -1137,8 +1090,16 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                         parse_source=result_item["parse_source"],
                         ai_evaluation=ai_eval,
                         parsed_resume=parsed_res,
+                        scoring_source=s3_output.get("scoring_source", "lora"),
+                        extraction_source=(s3_output.get("extraction_source", "qwen_fallback") if result_item["parsed_resume"] is None
+                                           else result_item.get("extraction_source", "v3")),
+                        fallback_reason=s3_output.get("fallback_reason", ""),
                     )
                     top_candidates.append(candidate.model_dump())
+                    if s3_output.get("extraction_source") == "base_json_recovery":
+                        key = (session_id, RESUME_FILE_HASHES.get(item["resume_id"], item["resume_id"]), EXTRACTION_CONFIG_VERSION)
+                        EXTRACTION_CACHE[key] = dict(result_item, parsed_resume=parsed_res,
+                            parse_source=QWEN_FALLBACK_SOURCE, extraction_source="base_json_recovery")
                 except Exception as error:
                     logger.error(
                         f"[S3 候选人结果失败] idx={idx}, "
@@ -1154,6 +1115,8 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                     )
             update_task_record(
                 task_id,
+                pool_stats={**task.get("pool_stats", {}), "processed_count":len(top_candidates)+len(candidate_failures),
+                            "scored_count":len(top_candidates), "failed_count":len(candidate_failures)},
                 progress=scaled_progress(
                     70,
                     29,
@@ -1166,11 +1129,11 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             aggregate_error = aggregate_candidate_error(candidate_failures)
             update_task_record(
                 task_id,
-                candidate_summary=candidate_summary(
+                candidate_summary={**task.get("pool_stats", {}), **candidate_summary(
                     len(selected_filenames),
                     0,
                     candidate_failures,
-                ),
+                ), "displayed_count":0},
                 candidate_errors=candidate_failures,
             )
             raise AIModelServiceError(
@@ -1180,18 +1143,31 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             )
 
         # --- 收尾 ---
+        require_task_active(task)
         top_candidates.sort(key=candidate_sort_key)
+        previous_key = None
+        rank = 0
+        for position, candidate in enumerate(top_candidates, 1):
+            key = candidate_sort_key(candidate)[:-1]
+            if key != previous_key:
+                rank = position
+            candidate["rank"] = rank
+            previous_key = key
         summary = candidate_summary(
             len(selected_filenames),
             len(top_candidates),
             candidate_failures,
         )
+        summary.update(task.get("pool_stats", {}))
+        summary.update(processed_count=len(selected_filenames), scored_count=len(top_candidates),
+                       failed_count=len(candidate_failures), requested_count=target_count,
+                       displayed_count=min(target_count, len(top_candidates)))
         update_task_record(
             task_id,
             status="succeeded",
             stage=4,
             is_done=True,
-            results=top_candidates,
+            results=top_candidates[:target_count],
             msg=(
                 "评估完成"
                 if not candidate_failures
@@ -1261,10 +1237,13 @@ async def run_pipeline_controlled(
             if task is None or task.get("is_done"):
                 return
             if TASK_TIMEOUT_SECONDS > 0:
-                await asyncio.wait_for(
-                    pipeline_worker(task_id, jd_text, target_count),
-                    timeout=TASK_TIMEOUT_SECONDS,
-                )
+                worker = asyncio.create_task(pipeline_worker(task_id, jd_text, target_count))
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker), timeout=TASK_TIMEOUT_SECONDS)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    task["stop_requested"] = True
+                    await asyncio.gather(worker, return_exceptions=True)
+                    raise
             else:
                 await pipeline_worker(task_id, jd_text, target_count)
     except asyncio.TimeoutError:
@@ -1323,11 +1302,23 @@ def create_task_record(
         "request": {
             "jd_text": jd_text,
             "target_count": target_count,
+            "resume_ids": [rid for rid, owner in RESUME_SESSION_OWNERS.items() if owner == session_id],
         },
     }
     ACTIVE_TASKS[task_id] = task
     persist_runtime_state()
     return task_id, task
+
+@app.get("/api/v1/resume/{resume_id}/pdf")
+async def view_original_pdf(resume_id: str, request: Request):
+    session_id = active_session_id(request)
+    if not session_id or RESUME_SESSION_OWNERS.get(resume_id) != session_id:
+        raise HTTPException(404, "当前会话中不存在该简历")
+    path = os.path.join(RAW_RESUME_DIR, os.path.basename(resume_id))
+    if not os.path.isfile(path):
+        raise HTTPException(404, "简历已过期")
+    return FileResponse(path, media_type="application/pdf", headers={"Cache-Control":"no-store"})
+
 
 @app.post("/api/v1/task/submit")
 async def submit_task(
@@ -1338,6 +1329,10 @@ async def submit_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if any(t.get("session_id") == session_id and t.get("status") in {"queued", "running"}
+           for t in ACTIVE_TASKS.values()):
+        return error_response(request=request, status_code=409, msg="当前会话已有运行中的任务",
+                              error_type="TASK_ALREADY_RUNNING")
     if task_capacity_reached():
         return error_response(
             request=request,

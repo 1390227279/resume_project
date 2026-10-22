@@ -80,7 +80,8 @@ class CandidateProcessingTestCase(unittest.TestCase):
 
         self.assertEqual(
             summary,
-            {"recalled_count": 2, "succeeded_count": 1, "failed_count": 1},
+            {"recalled_count": 2, "succeeded_count": 1, "failed_count": 1,
+             "scored_count":1, "processed_count":2},
         )
         self.assertEqual(aggregate["type"], "MODEL_TIMEOUT")
         self.assertTrue(aggregate["retryable"])

@@ -8,7 +8,7 @@ class ResumeVectorizer:
         local_path = os.path.abspath(os.path.join(os.path.dirname(__file__), f"../../models/{model_name_or_path.split('/')[-1]}"))
         actual_path = local_path if os.path.exists(local_path) else model_name_or_path
         
-        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.device = os.getenv("RESUME_RECALL_DEVICE", "cpu")
         
         try:
             logger.info(f"⏳ [S1] 正在加载 BGE 向量模型至 {self.device}...")

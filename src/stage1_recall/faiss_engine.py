@@ -11,7 +11,7 @@ from src.utils.logger import logger
 class FAISSEngine:
     def __init__(self, dimension: int = 512, use_gpu: bool = True):
         self.dimension = dimension
-        self.use_gpu = use_gpu and faiss.get_num_gpus() > 0
+        self.use_gpu = use_gpu and os.getenv("RESUME_FAISS_GPU", "0") == "1" and faiss.get_num_gpus() > 0
         self._gpu_resources = None
         self.index = None
         self.doc_ids = []  # 扁平化维护所有分块对应的 parent_id 映射

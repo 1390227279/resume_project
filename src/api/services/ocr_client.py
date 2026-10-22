@@ -1,4 +1,5 @@
 from typing import Any
+import asyncio
 
 import httpx
 
@@ -28,15 +29,15 @@ class AIModelClient:
     S3_DECISION_URL = "http://127.0.0.1:8001/v1/evaluate"
 
     @classmethod
-    async def call_vision_service(cls, image_path: str) -> S2ExtractionResult:
+    async def call_vision_service(cls, image_path: str, job_id: str = "") -> S2ExtractionResult:
         """
         兼容 S2 纯文本和直接 JSON 响应，统一转成内部解析结果。
         """
         logger.info("👉 [通信兵] 正向 8002 端口发送内部图片")
-        payload = {"image_path": image_path}
+        payload = {"image_path": image_path, "job_id":job_id}
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(cls.S2_VISION_URL, json=payload, timeout=60.0)
+                resp = await client.post(cls.S2_VISION_URL, json=payload, timeout=1200.0)
                 resp.raise_for_status()
                 result = resp.json()
 
@@ -52,6 +53,7 @@ class AIModelClient:
             raise
         except httpx.TimeoutException as e:
             logger.error(f"[S2 请求超时] error_type={type(e).__name__}")
+            await cls.drain_inference(cls.S2_VISION_URL, job_id)
             raise AIModelServiceError(
                 "OCR 服务请求超时",
                 error_type="MODEL_TIMEOUT",
@@ -76,6 +78,7 @@ class AIModelClient:
         jd_text: str,
         resume_text: str,
         parsed_resume: dict[str, Any] | None = None,
+        job_id: str = "",
     ) -> dict:
         """
         直接 JSON 路径发送 ParsedResume + JD；回退路径发送 OCR 文本 + JD。
@@ -87,11 +90,12 @@ class AIModelClient:
             "jd_text": jd_text,
             "resume_text": resume_text,
             "parsed_resume": parsed_resume,
+            "job_id":job_id,
         }
         
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(cls.S3_DECISION_URL, json=payload, timeout=180.0)
+                resp = await client.post(cls.S3_DECISION_URL, json=payload, timeout=900.0)
                 resp.raise_for_status()
                 result = resp.json()
 
@@ -108,7 +112,9 @@ class AIModelClient:
                                 data.get("parsed_resume")
                             )
                         )
-                    logger.info("✅ [通信兵] S3 大脑完美完成【信息抽取与打分】！")
+                    for key in ("scoring_source", "extraction_source", "fallback_reason"):
+                        validated_data[key] = data.get(key, "")
+                    logger.info("S3评分输出校验通过")
                     return validated_data
 
                 logger.error(f"❌ [通信兵] S3 业务报错: code={result.get('code')}")
@@ -118,10 +124,12 @@ class AIModelClient:
             raise
         except httpx.TimeoutException as e:
             logger.error(f"❌ [通信兵] S3 请求超时: error_type={type(e).__name__}")
+            await cls.drain_inference(cls.S3_DECISION_URL, job_id)
             raise AIModelServiceError(
                 "决策模型请求超时",
                 error_type="MODEL_TIMEOUT",
             ) from e
+
         except httpx.HTTPError as e:
             logger.error(f"❌ [通信兵] S3 网络异常: error_type={type(e).__name__}")
             raise AIModelServiceError("决策模型服务不可用") from e
@@ -132,3 +140,31 @@ class AIModelClient:
                 error_type="MODEL_INVALID_RESPONSE",
                 retryable=False,
             ) from e
+
+    @classmethod
+    async def drain_inference(cls, service_url: str, job_id: str) -> None:
+        if not job_id:
+            return
+        url = service_url.rsplit("/v1/", 1)[0] + "/v1/cancel/" + job_id
+        async with httpx.AsyncClient(timeout=10) as client:
+            while True:
+                try:
+                    response = await client.post(url)
+                    response.raise_for_status()
+                    if response.json().get("done"):
+                        return
+                except httpx.ConnectError:
+                    # The local worker process has exited, so it no longer uses files.
+                    return
+                except (httpx.HTTPError, ValueError):
+                    pass
+                await asyncio.sleep(1)
+
+    @classmethod
+    async def cancel_inference(cls, job_id: str) -> None:
+        async with httpx.AsyncClient(timeout=5) as client:
+            for base in (cls.S2_VISION_URL, cls.S3_DECISION_URL):
+                try:
+                    await client.post(base.rsplit("/v1/", 1)[0] + "/v1/cancel/" + job_id)
+                except httpx.HTTPError:
+                    pass
