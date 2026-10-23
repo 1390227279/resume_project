@@ -193,7 +193,8 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["data"]["max_file_size_mb"], 10)
-        self.assertEqual(body["data"]["max_files_per_batch"], 20)
+        self.assertEqual(body["data"]["max_files_per_batch"], 100)
+        self.assertEqual(body["data"]["upload_contract_version"], 2)
         self.assertEqual(body["data"]["task_timeout_seconds"], 14400)
         self.assertEqual(body["data"]["max_concurrent_tasks"], 1)
         self.assertEqual(body["data"]["max_queued_tasks"], 10)
@@ -725,7 +726,10 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_duplicate_pdf_content_is_rejected_and_removed(self):
-        content = b"%PDF-same-content"
+        import fitz
+        with fitz.open() as doc:
+            doc.new_page()
+            content = doc.tobytes()
         digest = hashlib.sha256(content).hexdigest()
         gateway.RESUME_FILE_HASHES["RESUME_EXISTING.pdf"] = digest
         gateway.RESUME_SESSION_OWNERS[
@@ -750,15 +754,19 @@ class GatewayContractTestCase(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory() as temp_dir,
             patch.object(gateway, "RAW_RESUME_DIR", temp_dir),
         ):
+            gateway.S1Engine.faiss_engine.doc_ids = ["RESUME_EXISTING.pdf"]
+            background = BackgroundTasks()
             response = await gateway.upload_database(
                 make_request("/api/v1/database/upload"),
-                BackgroundTasks(),
+                background,
                 [FakeUpload()],
             )
-
-            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.status_code, 202)
+            await background()
+            batch = gateway.ACTIVE_BATCHES[response_body(response)["data"]["batch_id"]]
+            self.assertEqual(batch["status"], "succeeded")
             self.assertEqual(
-                response_body(response)["error"]["details"][0]["reason"],
+                batch["duplicates"][0]["reason"],
                 "DUPLICATE_CONTENT",
             )
             self.assertEqual(os.listdir(temp_dir), [])

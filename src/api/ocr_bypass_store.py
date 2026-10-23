@@ -12,7 +12,7 @@ def _safe_internal_resume_id(value: object) -> str | None:
         return None
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         return None
-    if not value.lower().endswith(".pdf"):
+    if Path(value).suffix.lower() not in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
         return None
     return value
 

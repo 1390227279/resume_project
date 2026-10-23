@@ -5,6 +5,10 @@ from PIL import Image
 
 
 def render_document(pdf_path: str, output_path: str) -> None:
+    if not pdf_path.lower().endswith(".pdf"):
+        from src.api.upload_v2 import render_image
+        render_image(pdf_path, output_path)
+        return
     import fitz
     max_pages = int(os.getenv("RESUME_PDF_MAX_PAGES", "12"))
     max_pixels = int(os.getenv("RESUME_PDF_MAX_PIXELS", "40000000"))

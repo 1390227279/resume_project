@@ -4,6 +4,7 @@ import uuid
 import os
 import tempfile
 import time
+from types import SimpleNamespace
 from datetime import datetime, timezone
 import fitz  # PyMuPDF
 from PIL import Image  # 引入图像处理库，用于拼接长图
@@ -41,6 +42,11 @@ from src.api.model_contract import (
 )
 from src.api.schemas import TaskSubmitRequest, CandidateData
 from src.api.document_image import render_document
+from src.api import upload_v2
+
+
+def upload_context():
+    return SimpleNamespace(**globals())
 from src.api.services.ocr_client import AIModelClient, AIModelServiceError
 from src.api.source_filename_store import (
     load_source_filename_map,
@@ -134,8 +140,6 @@ from src.api.upload_security import (
     UploadValidationError,
     configured_non_negative_int,
     safe_display_filename,
-    save_pdf_upload,
-    validate_upload_metadata,
 )
 
 from src.stage1_recall.extractor import PDFExtractor
@@ -167,7 +171,7 @@ RUNTIME_STATE_PATH = os.path.join(VECTOR_DB_DIR, "runtime_state.json")
 SESSION_STATE_PATH = os.path.join(VECTOR_DB_DIR, "session_state.json")
 MAX_FILE_SIZE_MB = configured_non_negative_int("RESUME_MAX_FILE_SIZE_MB", default=10)
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
-MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=20)
+MAX_FILES_PER_BATCH = configured_non_negative_int("RESUME_MAX_FILES_PER_BATCH", default=100)
 TASK_TIMEOUT_SECONDS = configured_non_negative_int("TASK_TIMEOUT_SECONDS", default=14400)
 MAX_CONCURRENT_TASKS = max(
     configured_non_negative_int("RESUME_MAX_CONCURRENT_TASKS", default=1),
@@ -264,6 +268,7 @@ def _restore_runtime_state() -> None:
             )
             recovered = True
     for batch in restored_batches.values():
+        upload_v2.cleanup_staging(upload_context(), batch)
         if batch.get("status") in {"queued", "running"}:
             batch["status"] = "failed"
             batch["failed"] = max(
@@ -520,6 +525,7 @@ async def cleanup_session(session_id: str) -> bool:
         for batch_id, batch in ACTIVE_BATCHES.items()
         if batch.get("session_id") == session_id
     ]:
+        upload_v2.cleanup_staging(upload_context(), ACTIVE_BATCHES[batch_id])
         ACTIVE_BATCHES.pop(batch_id, None)
     for pending_key in [
         pending_key
@@ -697,6 +703,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Nexus Core API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(upload_v2.UploadBodyLimitMiddleware)
 
 
 @app.middleware("http")
@@ -773,9 +780,9 @@ async def get_system_capabilities(request: Request):
         status_code=200,
         msg="操作成功",
         data={
-            "accepted_file_types": ["application/pdf"],
-            "max_file_size_mb": MAX_FILE_SIZE_MB,
-            "max_files_per_batch": MAX_FILES_PER_BATCH,
+            **upload_v2.capabilities(upload_context()),
+            "max_file_size_mb": upload_v2.Limits.configured(upload_context()).file_bytes / upload_v2.CHUNK,
+            "max_files_per_batch": upload_v2.Limits.configured(upload_context()).files,
             "target_count_min": 1,
             "target_count_max": 25,
             "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
@@ -856,7 +863,7 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
         return dict(EXTRACTION_CACHE[key], resume_id=filename,
                     source_filename=RESUME_SOURCE_FILENAMES.get(filename, filename))
     pdf_path = os.path.join(RAW_RESUME_DIR, filename)
-    native = S1Engine.extractor.extract_text(pdf_path)
+    native = S1Engine.extractor.extract_text(pdf_path) if filename.lower().endswith(".pdf") else ""
     with tempfile.TemporaryDirectory(prefix="resume-document-") as directory:
         image_path = os.path.join(directory, "document.png")
         render_document(pdf_path, image_path)
@@ -1087,6 +1094,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                     candidate = CandidateData(
                         resume_id=result_item["resume_id"],
                         source_filename=result_item["source_filename"],
+                        **upload_v2.metadata(upload_context(), result_item["resume_id"]),
                         parse_source=result_item["parse_source"],
                         ai_evaluation=ai_eval,
                         parsed_resume=parsed_res,
@@ -1311,13 +1319,23 @@ def create_task_record(
 
 @app.get("/api/v1/resume/{resume_id}/pdf")
 async def view_original_pdf(resume_id: str, request: Request):
+    if not resume_id.lower().endswith(".pdf"):
+        raise HTTPException(404, "该简历不是PDF")
+    return await view_original_document(resume_id, request)
+
+
+@app.get("/api/v1/resume/{resume_id}/original")
+async def view_original_document(resume_id: str, request: Request):
     session_id = active_session_id(request)
     if not session_id or RESUME_SESSION_OWNERS.get(resume_id) != session_id:
         raise HTTPException(404, "当前会话中不存在该简历")
     path = os.path.join(RAW_RESUME_DIR, os.path.basename(resume_id))
     if not os.path.isfile(path):
         raise HTTPException(404, "简历已过期")
-    return FileResponse(path, media_type="application/pdf", headers={"Cache-Control":"no-store"})
+    meta = upload_v2.metadata(upload_context(), resume_id)
+    return FileResponse(path, media_type=meta["media_type"],
+        filename=RESUME_SOURCE_FILENAMES.get(resume_id, resume_id),
+        content_disposition_type="inline", headers={"Cache-Control":"no-store", "X-Content-Type-Options":"nosniff"})
 
 
 @app.post("/api/v1/task/submit")
@@ -1329,6 +1347,10 @@ async def submit_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if any(b.get("session_id") == session_id and b.get("status") in {"queued", "running"}
+           for b in ACTIVE_BATCHES.values()):
+        return error_response(request=request, status_code=409, msg="简历仍在检查或入库中",
+                              error_type="UPLOAD_BATCH_RUNNING")
     if any(t.get("session_id") == session_id and t.get("status") in {"queued", "running"}
            for t in ACTIVE_TASKS.values()):
         return error_response(request=request, status_code=409, msg="当前会话已有运行中的任务",
@@ -1642,8 +1664,11 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
     errors = []
 
     for saved_upload in saved_uploads:
+        if batch.get("upload_contract_version") == 2 and ACTIVE_SESSIONS.get(batch["session_id"], {}).get("closing"):
+            raise UploadValidationError("SESSION_EXPIRED")
         try:
-            text = S1Engine.extractor.extract_text(saved_upload.path)
+            text = (S1Engine.extractor.extract_text(saved_upload.path)
+                    if saved_upload.internal_filename.lower().endswith(".pdf") else "")
         except Exception as e:
             logger.error(
                 f"❌ [入库文本提取失败] batch_id={batch_id}, "
@@ -1673,6 +1698,8 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
 
     indexed_uploads = []
     if text_uploads:
+        if batch.get("upload_contract_version") == 2 and ACTIVE_SESSIONS.get(batch["session_id"], {}).get("closing"):
+            raise UploadValidationError("SESSION_EXPIRED")
         texts = [text for _, text in text_uploads]
         doc_ids = [
             saved_upload.internal_filename
@@ -1806,7 +1833,8 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
     failed_count = len(unique_failed_uploads)
     batch.update(
         {
-            "status": "succeeded" if succeeded_count > 0 else "failed",
+            "status": ("running" if batch.get("upload_contract_version") == 2
+                       else "succeeded" if succeeded_count > 0 else "failed"),
             "processed": succeeded_count + failed_count,
             "succeeded": succeeded_count,
             "failed": failed_count,
@@ -1939,6 +1967,8 @@ async def get_batch_status(batch_id: str, request: Request):
         msg="操作成功",
         data={
             "batch_id": batch_id,
+            **{key: batch[key] for key in ("phase", "total_is_final", "discovered_count", "accepted_count",
+                "rejected_count", "duplicate_count", "rejected", "duplicates", "items", "archive_results", "ignored_count") if key in batch},
             "status": batch["status"],
             "total": batch["total"],
             "processed": batch["processed"],
@@ -1977,6 +2007,7 @@ async def list_database_resumes(request: Request):
                         resume_id,
                     ),
                     "size_bytes": os.path.getsize(resume_path),
+                    **upload_v2.metadata(upload_context(), resume_id),
                     "recall_mode": (
                         "ocr_bypass"
                         if resume_id in OCR_BYPASS_RESUME_IDS
@@ -2003,7 +2034,7 @@ async def delete_database_resume(resume_id: str, request: Request):
     if (
         os.path.basename(resume_id) != resume_id
         or not resume_id.startswith("RESUME_")
-        or not resume_id.lower().endswith(".pdf")
+        or os.path.splitext(resume_id)[1].lower() not in upload_v2.MEDIA
     ):
         return error_response(
             request=request,
@@ -2138,6 +2169,8 @@ async def delete_database_resume(resume_id: str, request: Request):
                     "[简历文件延迟清理失败] "
                     f"error_type={type(error).__name__}"
                 )
+        ACTIVE_SESSIONS.get(session_id, {}).get("resume_metadata", {}).pop(resume_id, None)
+        persist_session_state()
         return api_response(
             request=request,
             status_code=200,
@@ -2156,99 +2189,8 @@ async def upload_database(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
 ):
-    session_id = active_session_id(request)
-    if session_id is None:
-        return session_required_response(request)
-    logger.info(f"📥 收到 {len(files)} 份简历上传请求，开始安全落盘...")
-    saved_uploads = []
-    rejected = []
-    seen_filenames = set()
+    return await upload_v2.receive(upload_context(), request, background_tasks, files)
 
-    for index, file in enumerate(files):
-        display_filename = safe_display_filename(file.filename)
-        try:
-            source_filename = validate_upload_metadata(file.filename, file.content_type)
-            normalized_filename = source_filename.casefold()
-            if normalized_filename in seen_filenames:
-                raise UploadValidationError("DUPLICATE_FILENAME")
-            if MAX_FILES_PER_BATCH > 0 and index >= MAX_FILES_PER_BATCH:
-                raise UploadValidationError("TOO_MANY_FILES")
-
-            saved_upload = await save_pdf_upload(
-                file,
-                RAW_RESUME_DIR,
-                max_size_bytes=MAX_FILE_SIZE_BYTES,
-            )
-            async with UPLOAD_STATE_LOCK:
-                existing_resume_id = next(
-                    (
-                        resume_id
-                        for resume_id, digest in RESUME_FILE_HASHES.items()
-                        if (
-                            digest == saved_upload.sha256
-                            and RESUME_SESSION_OWNERS.get(resume_id)
-                            == session_id
-                        )
-                    ),
-                    None,
-                )
-                pending_key = (session_id, saved_upload.sha256)
-                pending_resume_id = PENDING_UPLOAD_HASHES.get(
-                    pending_key
-                )
-                if existing_resume_id or pending_resume_id:
-                    try:
-                        os.remove(saved_upload.path)
-                    except FileNotFoundError:
-                        pass
-                    raise UploadValidationError("DUPLICATE_CONTENT")
-                PENDING_UPLOAD_HASHES[pending_key] = (
-                    saved_upload.internal_filename
-                )
-            seen_filenames.add(normalized_filename)
-            RESUME_SOURCE_FILENAMES[
-                saved_upload.internal_filename
-            ] = saved_upload.source_filename
-            RESUME_SESSION_OWNERS[
-                saved_upload.internal_filename
-            ] = session_id
-            saved_uploads.append(saved_upload)
-        except UploadValidationError as e:
-            rejected.append({"filename": display_filename, "reason": e.reason})
-
-    if not saved_uploads:
-        return error_response(
-            request=request,
-            status_code=422,
-            msg="所有文件均被拒绝",
-            error_type="VALIDATION_ERROR",
-            details=rejected,
-        )
-
-    batch_id = f"BATCH_{uuid.uuid4().hex[:12].upper()}"
-    ACTIVE_BATCHES[batch_id] = {
-        "status": "queued",
-        "total": len(saved_uploads),
-        "processed": 0,
-        "succeeded": 0,
-        "failed": 0,
-        "bypassed": 0,
-        "errors": [],
-        "session_id": session_id,
-    }
-    persist_runtime_state()
-    persist_session_state()
-    background_tasks.add_task(process_upload_batch, batch_id, saved_uploads)
-    return api_response(
-        request=request,
-        status_code=202,
-        msg="文件已接收，正在入库",
-        data={
-            "batch_id": batch_id,
-            "accepted_count": len(saved_uploads),
-            "rejected": rejected,
-        },
-    )
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)

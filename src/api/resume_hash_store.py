@@ -15,7 +15,7 @@ def _safe_resume_id(value: object) -> str | None:
         return None
     if "/" in value or "\\" in value or Path(value).name != value:
         return None
-    if not value.lower().endswith(".pdf"):
+    if Path(value).suffix.lower() not in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}:
         return None
     return value
 

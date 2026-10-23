@@ -43,7 +43,7 @@ def load_session_state(
         if (
             isinstance(resume_id, str)
             and resume_id.startswith("RESUME_")
-            and resume_id.lower().endswith(".pdf")
+            and os.path.splitext(resume_id)[1].lower() in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
             and valid_session_id(session_id)
             and session_id in sessions
         )
@@ -67,7 +67,7 @@ def save_session_state(
         if (
             isinstance(resume_id, str)
             and resume_id.startswith("RESUME_")
-            and resume_id.lower().endswith(".pdf")
+            and os.path.splitext(resume_id)[1].lower() in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
             and session_id in safe_sessions
         )
     }

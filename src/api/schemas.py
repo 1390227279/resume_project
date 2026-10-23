@@ -82,6 +82,9 @@ class AIEvaluationSchema(BaseModel):
 class CandidateData(BaseModel):
     resume_id: str
     source_filename: str
+    source_relative_path: str = ""
+    source_archive: str | None = None
+    media_type: str = "application/pdf"
     parse_source: Literal["deepseek_direct_json", "qwen_fallback"]
     ai_evaluation: AIEvaluationSchema
     parsed_resume: ParsedResumeSchema
