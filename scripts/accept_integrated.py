@@ -38,7 +38,7 @@ def sample_pdfs(directory):
                 pix = page.get_pixmap(matrix=fitz.Matrix(2,2))
                 image_page = image_doc.new_page(width=612,height=792)
                 image_page.insert_image(image_page.rect,stream=pix.tobytes("png"))
-            image_doc.save(scan)
+            image_doc.save(scan, deflate=True)
     return native, scan
 
 def run():
@@ -57,6 +57,7 @@ def run():
     report = {"status":"running", "device":args.device,
         "code_commit":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()}
     started = False
+    session = None
     try:
         env = dict(os.environ,RESUME_GPU=str(args.device),RESUME_GATEWAY_HOST="127.0.0.1")
         subprocess.run(["bash","scripts/start_integrated.sh"],cwd=ROOT,env=env,check=True)
@@ -108,6 +109,12 @@ def run():
         report["status"] = "passed"
     except Exception as exc:
         report.update(status="failed",error=f"{type(exc).__name__}: {exc}")
+        if session:
+            try:
+                httpx.post(f"http://127.0.0.1:8000/api/v1/session/{session}/release",timeout=10)
+                time.sleep(25)
+            except httpx.HTTPError:
+                pass
         raise
     finally:
         if started:
