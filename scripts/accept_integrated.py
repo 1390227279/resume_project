@@ -16,6 +16,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "run/integration_acceptance.json"
+REFERENCE_IMAGE = ROOT / "data/synthetic_resume_v3_3000/data/images/synthetic_v3_00000.png"
 
 def gpu_idle(index):
     uuid = subprocess.check_output(["nvidia-smi","-i",str(index),"--query-gpu=uuid","--format=csv,noheader"],text=True).strip()
@@ -56,6 +57,7 @@ def run():
         time.sleep(60)
     report = {"status":"running", "device":args.device,
         "code_commit":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()}
+    OUTPUT.write_text(json.dumps(report),encoding="utf-8")
     started = False
     session = None
     try:
@@ -70,6 +72,12 @@ def run():
             session = data("POST","/session")["session_id"]
             client.headers["X-Resume-Session-ID"] = session
             report["model_health"] = {name:httpx.get(f"http://127.0.0.1:{port}/health").json() for name,port in (("ocr",8002),("qwen",8001))}
+            reference = httpx.post("http://127.0.0.1:8002/v1/extract_resume",json={
+                "image_path":str(REFERENCE_IMAGE),"job_id":"acceptance-reference"},timeout=1200)
+            reference.raise_for_status()
+            reference_data = reference.json()["data"]
+            assert reference_data.get("parsed_resume") is not None, "V3 reference image failed structured extraction"
+            report["reference_extraction"] = reference_data
             with tempfile.TemporaryDirectory(prefix="resume-acceptance-") as directory:
                 native, scan = sample_pdfs(Path(directory))
                 with native.open("rb") as first, scan.open("rb") as second:
@@ -90,6 +98,8 @@ def run():
                     return data("GET","/task/result/" + task["task_id"])
                 first_result = score("Backend Engineer. Required: Python, FastAPI, PostgreSQL and automated API testing. Preferred: Docker deployment experience.",1)
                 assert first_result["summary"]["survived_count"] == 2, first_result
+                assert first_result["summary"]["text_recalled_count"] == 1, first_result
+                assert first_result["summary"]["ocr_bypass_count"] == 1, first_result
                 assert first_result["summary"]["scored_count"] == 2, first_result
                 assert len(first_result["top_candidates"]) == 1, first_result
                 for candidate in first_result["top_candidates"]:

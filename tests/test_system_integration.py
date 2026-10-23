@@ -33,6 +33,14 @@ def test_all_pdf_pages_rendered(tmp_path):
     render_document(str(source), str(target))
     with Image.open(target) as image: assert image.size == (200,800)
 
+def test_image_blocks_are_not_indexed_as_native_text(tmp_path):
+    from scripts.accept_integrated import sample_pdfs
+    from src.stage1_recall.extractor import PDFExtractor
+    native, scan = sample_pdfs(tmp_path)
+    extractor = PDFExtractor()
+    assert "FastAPI" in extractor.extract_text(str(native))
+    assert extractor.extract_text(str(scan)) == ""
+
 def test_qwen_one_base_fallback_and_raw_recovery():
     from src.stage3_decision import decision_agent as agent
     req = agent.EvaluateRequest(jd_text="Engineer", parsed_resume=ParsedResumeSchema())

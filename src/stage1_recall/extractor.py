@@ -25,6 +25,10 @@ class PDFExtractor:
                 blocks = page.get_text("blocks", sort=True)
                 
                 for b in blocks:
+                    # PyMuPDF also emits image metadata as blocks (type 1).
+                    # It is not native resume text and must never enter Stage1.
+                    if len(b) > 6 and b[6] != 0:
+                        continue
                     # blocks 返回的元组中，索引 4 是具体的文本字符串
                     block_text = b[4].strip()
                     if block_text:
