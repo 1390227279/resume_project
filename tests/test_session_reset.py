@@ -165,3 +165,29 @@ async def test_http_reset_status_capability_and_write_gate(isolated):
             assert response.json()["error"]["type"] == "SESSION_RESETTING"
         response = await client.get(f"/api/v1/session/{TEST_SESSION_ID}/reset",headers=headers)
         assert response.json()["data"]["status"] == "resetting"
+
+
+@pytest.mark.anyio
+async def test_late_upload_body_cannot_enter_pool_after_reset_completed(isolated):
+    started, resume_body = asyncio.Event(), asyncio.Event()
+    async def delayed_body():
+        yield b'--test\r\nContent-Disposition: form-data; name="files"; filename="late.png"\r\nContent-Type: image/png\r\n\r\n'
+        started.set()
+        await resume_body.wait()
+        yield image()
+        yield b'\r\n--test--\r\n'
+    headers = {gateway.SESSION_HEADER: TEST_SESSION_ID}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app),base_url="http://test") as client:
+        pending = asyncio.create_task(client.post("/api/v1/database/upload",
+            headers={**headers,"content-type":"multipart/form-data; boundary=test"},content=delayed_body()))
+        await started.wait()
+        reset = await client.post(f"/api/v1/session/{TEST_SESSION_ID}/reset",headers=headers)
+        assert reset.status_code == 200
+        resume_body.set()
+        late = await pending
+        assert late.status_code == 409
+        assert late.json()["error"]["type"] == "REQUEST_SUPERSEDED"
+        assert not list(isolated.glob("RESUME_*"))
+        assert not gateway.ACTIVE_BATCHES
+        _, fresh = await submit([upload("new.png",image())])
+        assert fresh["succeeded"] == 1

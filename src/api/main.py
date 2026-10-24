@@ -337,6 +337,7 @@ def _restore_session_state() -> None:
             "cleanup_after": cleanup_after,
             "resume_metadata": session.get("resume_metadata", {}),
             "resetting": bool(session.get("resetting", False)),
+            "pool_generation": int(session.get("pool_generation", 0)),
         }
 
     ACTIVE_SESSIONS.clear()
@@ -570,8 +571,10 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
     if keep_session:
         created_at = session.get("created_at", time.time())
         cleanup_after = session.get("cleanup_after")
+        generation = session.get("pool_generation", 0)
         session.clear()
-        session.update(created_at=created_at, last_seen=time.time(), cleanup_after=cleanup_after, resetting=False)
+        session.update(created_at=created_at, last_seen=time.time(), cleanup_after=cleanup_after,
+                       resetting=False, pool_generation=generation)
     else:
         ACTIVE_SESSIONS.pop(session_id, None)
     for key in [key for key in EXTRACTION_CACHE if key[0] == session_id]:
@@ -759,6 +762,7 @@ app.add_middleware(upload_v2.UploadBodyLimitMiddleware)
 async def attach_request_id(request: Request, call_next):
     request_id = ensure_request_id(request)
     session_id = request.headers.get(SESSION_HEADER, "")
+    request.state.pool_generation = ACTIVE_SESSIONS.get(session_id, {}).get("pool_generation", 0)
     if (ACTIVE_SESSIONS.get(session_id, {}).get("resetting") and
         ((request.method == "POST" and (request.url.path == "/api/v1/database/upload" or
                                         request.url.path.startswith("/api/v1/task/"))) or
@@ -919,6 +923,14 @@ def session_resetting_response(request: Request):
                           error_type="SESSION_RESETTING", retryable=True)
 
 
+def superseded_write_response(session_id: str, request: Request):
+    current = ACTIVE_SESSIONS[session_id].get("pool_generation", 0)
+    if getattr(request.state, "pool_generation", current) != current:
+        return error_response(request=request, status_code=409, msg="旧批次请求已失效，请重新选择文件或提交新任务",
+                              error_type="REQUEST_SUPERSEDED", retryable=False)
+    return None
+
+
 @app.post("/api/v1/session/{session_id}/reset")
 async def reset_browser_session(session_id: str, request: Request):
     owner = active_session_id(request)
@@ -927,6 +939,8 @@ async def reset_browser_session(session_id: str, request: Request):
     if owner != session_id:
         return error_response(request=request, status_code=404, msg="临时会话不存在", error_type="SESSION_NOT_FOUND")
     session = ACTIVE_SESSIONS[session_id]
+    if not session.get("resetting"):
+        session["pool_generation"] = session.get("pool_generation", 0) + 1
     session["resetting"] = True
     persist_session_state()
     try:
@@ -1445,6 +1459,9 @@ async def submit_task(
         return session_required_response(request)
     if ACTIVE_SESSIONS[session_id].get("resetting"):
         return session_resetting_response(request)
+    superseded = superseded_write_response(session_id, request)
+    if superseded is not None:
+        return superseded
     if any(b.get("session_id") == session_id and b.get("status") in {"queued", "running"}
            for b in ACTIVE_BATCHES.values()):
         return error_response(request=request, status_code=409, msg="简历仍在检查或入库中",

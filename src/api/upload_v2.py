@@ -365,6 +365,9 @@ async def receive(gateway, request, background_tasks, files):
         return gateway.session_required_response(request)
     if gateway.ACTIVE_SESSIONS[session_id].get("resetting"):
         return gateway.session_resetting_response(request)
+    superseded = gateway.superseded_write_response(session_id, request)
+    if superseded is not None:
+        return superseded
     cfg = Limits.configured(gateway)
     batch_id = "BATCH_" + uuid.uuid4().hex[:12].upper()
     batch = {"status": "running", "phase": "inspecting", "session_id": session_id,
@@ -382,6 +385,9 @@ async def receive(gateway, request, background_tasks, files):
     sources, rejected, total_bytes, scheduled = [], [], 0, False
     try:
         for upload in files:
+            superseded = gateway.superseded_write_response(session_id, request)
+            if superseded is not None:
+                return superseded
             if any(gateway.ACTIVE_SESSIONS.get(session_id, {}).get(key, False) for key in ("closing", "resetting")):
                 return gateway.error_response(request=request, status_code=401,
                     msg="临时会话已结束", error_type="SESSION_EXPIRED")
@@ -400,6 +406,9 @@ async def receive(gateway, request, background_tasks, files):
                 size = 0
                 with destination.open("xb") as target:
                     while chunk := await upload.read(CHUNK):
+                        superseded = gateway.superseded_write_response(session_id, request)
+                        if superseded is not None:
+                            return superseded
                         if any(gateway.ACTIVE_SESSIONS.get(session_id, {}).get(key, False) for key in ("closing", "resetting")):
                             return gateway.error_response(request=request, status_code=401,
                                 msg="临时会话已结束", error_type="SESSION_EXPIRED")
