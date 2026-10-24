@@ -234,7 +234,7 @@ def process_sync(gateway, batch_id, sources, directory, cfg):
     batch = gateway.ACTIVE_BATCHES[batch_id]
     session_id = batch["session_id"]
     stopped = lambda: (session_id not in gateway.ACTIVE_SESSIONS or
-                        gateway.ACTIVE_SESSIONS[session_id].get("closing", False))
+                        any(gateway.ACTIVE_SESSIONS[session_id].get(key, False) for key in ("closing", "resetting")))
     prepared, saved = [], []
     budget = {"bytes": 0, "entries": 0, "ignored": 0}
     batch.update(status="running", phase="inspecting")
@@ -363,6 +363,8 @@ async def receive(gateway, request, background_tasks, files):
     session_id = gateway.active_session_id(request)
     if session_id is None:
         return gateway.session_required_response(request)
+    if gateway.ACTIVE_SESSIONS[session_id].get("resetting"):
+        return gateway.session_resetting_response(request)
     cfg = Limits.configured(gateway)
     batch_id = "BATCH_" + uuid.uuid4().hex[:12].upper()
     batch = {"status": "running", "phase": "inspecting", "session_id": session_id,
@@ -380,7 +382,7 @@ async def receive(gateway, request, background_tasks, files):
     sources, rejected, total_bytes, scheduled = [], [], 0, False
     try:
         for upload in files:
-            if gateway.ACTIVE_SESSIONS.get(session_id, {}).get("closing", False):
+            if any(gateway.ACTIVE_SESSIONS.get(session_id, {}).get(key, False) for key in ("closing", "resetting")):
                 return gateway.error_response(request=request, status_code=401,
                     msg="临时会话已结束", error_type="SESSION_EXPIRED")
             name = gateway.safe_display_filename(upload.filename)
@@ -398,7 +400,7 @@ async def receive(gateway, request, background_tasks, files):
                 size = 0
                 with destination.open("xb") as target:
                     while chunk := await upload.read(CHUNK):
-                        if gateway.ACTIVE_SESSIONS.get(session_id, {}).get("closing", False):
+                        if any(gateway.ACTIVE_SESSIONS.get(session_id, {}).get(key, False) for key in ("closing", "resetting")):
                             return gateway.error_response(request=request, status_code=401,
                                 msg="临时会话已结束", error_type="SESSION_EXPIRED")
                         size += len(chunk)

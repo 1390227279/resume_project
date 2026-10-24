@@ -160,6 +160,7 @@ EXTRACTION_CACHE: dict[tuple[str, str, str], dict] = {}
 EXTRACTION_CONFIG_VERSION = "v3-longimage-3072-20261022"
 UPLOAD_STATE_LOCK = asyncio.Lock()
 SESSION_CLEANUP_TASK: asyncio.Task | None = None
+SESSION_CLEANUP_LOCKS: dict[str, asyncio.Lock] = {}
 SESSION_HEADER = "X-Resume-Session-ID"
 RAW_RESUME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/raw_resumes"))
 VECTOR_DB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data/vector_db"))
@@ -334,6 +335,8 @@ def _restore_session_state() -> None:
             "created_at": created_at,
             "last_seen": last_seen,
             "cleanup_after": cleanup_after,
+            "resume_metadata": session.get("resume_metadata", {}),
+            "resetting": bool(session.get("resetting", False)),
         }
 
     ACTIVE_SESSIONS.clear()
@@ -404,15 +407,33 @@ def session_owns_batch(session_id: str, batch: dict[str, Any] | None) -> bool:
     return batch is not None and batch.get("session_id") == session_id
 
 
-async def cleanup_session(session_id: str) -> bool:
+async def cleanup_session(session_id: str, *, keep_session: bool = False) -> bool:
+    lock = SESSION_CLEANUP_LOCKS.setdefault(session_id, asyncio.Lock())
+    async with lock:
+        # A second poll may have waited while the first reset completed. Do not
+        # restart cleanup and accidentally include a newly uploaded batch.
+        if keep_session and not ACTIVE_SESSIONS.get(session_id, {}).get("resetting"):
+            return True
+        try:
+            return await _cleanup_session_locked(session_id, keep_session=keep_session)
+        finally:
+            if session_id not in ACTIVE_SESSIONS and SESSION_CLEANUP_LOCKS.get(session_id) is lock:
+                SESSION_CLEANUP_LOCKS.pop(session_id, None)
+
+
+async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False) -> bool:
     session = ACTIVE_SESSIONS.get(session_id)
     if session is None:
         return True
 
-    session["closing"] = True
-    for task in ACTIVE_TASKS.values():
+    if not keep_session:
+        session["closing"] = True
+    for task_id, task in list(ACTIVE_TASKS.items()):
         if task.get("session_id") == session_id and not task.get("is_done"):
             task["stop_requested"] = True
+            queued = ACTIVE_PIPELINE_TASKS.get(task_id)
+            if task.get("status") == "queued" and queued is not None:
+                queued.cancel()
             job_id = task.get("active_resume_id")
             if job_id:
                 await AIModelClient.cancel_inference(job_id)
@@ -423,9 +444,8 @@ async def cleanup_session(session_id: str) -> bool:
         for batch in ACTIVE_BATCHES.values()
     )
     if has_active_batch:
-        session["cleanup_after"] = (
-            time.time() + SESSION_RELEASE_GRACE_SECONDS
-        )
+        if not keep_session:
+            session["cleanup_after"] = time.time() + SESSION_RELEASE_GRACE_SECONDS
         return False
 
     running_tasks = [
@@ -456,6 +476,9 @@ async def cleanup_session(session_id: str) -> bool:
         if resume_id in OCR_BYPASS_RESUME_IDS
     }
 
+    if keep_session and S1_ENGINE_LOCK.locked():
+        return False
+    file_cleanup_failed = False
     async with S1_ENGINE_LOCK:
         try:
             if hasattr(S1Engine.faiss_engine, "remove_documents"):
@@ -495,9 +518,8 @@ async def cleanup_session(session_id: str) -> bool:
             for resume_id, digest in hash_snapshot.items():
                 if digest is not None:
                     RESUME_FILE_HASHES[resume_id] = digest
-            session["cleanup_after"] = (
-                time.time() + SESSION_RELEASE_GRACE_SECONDS
-            )
+            if not keep_session:
+                session["cleanup_after"] = time.time() + SESSION_RELEASE_GRACE_SECONDS
             return False
 
         for resume_id in resume_ids:
@@ -511,7 +533,19 @@ async def cleanup_session(session_id: str) -> bool:
                     f"[会话 PDF 清理失败] resume_id={resume_id}, "
                     f"error_type={type(error).__name__}"
                 )
+                file_cleanup_failed = True
+                if source_snapshot.get(resume_id) is not None:
+                    RESUME_SOURCE_FILENAMES[resume_id] = source_snapshot[resume_id]
+                if hash_snapshot.get(resume_id) is not None:
+                    RESUME_FILE_HASHES[resume_id] = hash_snapshot[resume_id]
+                continue
             RESUME_SESSION_OWNERS.pop(resume_id, None)
+
+    if file_cleanup_failed:
+        if not keep_session:
+            session["cleanup_after"] = time.time() + SESSION_RELEASE_GRACE_SECONDS
+        persist_session_state()
+        return False
 
     for task_id in [
         task_id
@@ -533,12 +567,18 @@ async def cleanup_session(session_id: str) -> bool:
         if pending_key[0] == session_id
     ]:
         PENDING_UPLOAD_HASHES.pop(pending_key, None)
-    ACTIVE_SESSIONS.pop(session_id, None)
+    if keep_session:
+        created_at = session.get("created_at", time.time())
+        cleanup_after = session.get("cleanup_after")
+        session.clear()
+        session.update(created_at=created_at, last_seen=time.time(), cleanup_after=cleanup_after, resetting=False)
+    else:
+        ACTIVE_SESSIONS.pop(session_id, None)
     for key in [key for key in EXTRACTION_CACHE if key[0] == session_id]:
         EXTRACTION_CACHE.pop(key, None)
     persist_runtime_state()
     persist_session_state()
-    logger.info(f"[会话数据已清理] session_id={session_id}")
+    logger.info(f"[会话数据已清理] session_id={session_id}, retained={keep_session}")
     return True
 
 
@@ -571,6 +611,13 @@ async def session_cleanup_loop() -> None:
                     session["cleanup_after"] = (
                         time.time() + SESSION_RELEASE_GRACE_SECONDS
                     )
+        # Reset progresses independently of heartbeat/release deadlines.
+        for session_id, session in list(ACTIVE_SESSIONS.items()):
+            if session.get("resetting") and not session.get("closing"):
+                try:
+                    await cleanup_session(session_id, keep_session=True)
+                except Exception as error:
+                    logger.error(f"[批次重置清理失败] error_type={type(error).__name__}")
 
 
 def _reconcile_resume_hashes(allowed_resume_ids: set[str]) -> None:
@@ -673,7 +720,9 @@ async def lifespan(app: FastAPI):
             resume_id: session_id
             for resume_id, session_id in restored_owners.items()
             if (
-                resume_id in allowed_resume_ids
+                (resume_id in allowed_resume_ids or (
+                    os.path.basename(resume_id) == resume_id and
+                    os.path.isfile(os.path.join(RAW_RESUME_DIR, resume_id))))
                 and session_id in ACTIVE_SESSIONS
             )
         }
@@ -709,6 +758,14 @@ app.add_middleware(upload_v2.UploadBodyLimitMiddleware)
 @app.middleware("http")
 async def attach_request_id(request: Request, call_next):
     request_id = ensure_request_id(request)
+    session_id = request.headers.get(SESSION_HEADER, "")
+    if (ACTIVE_SESSIONS.get(session_id, {}).get("resetting") and
+        ((request.method == "POST" and (request.url.path == "/api/v1/database/upload" or
+                                        request.url.path.startswith("/api/v1/task/"))) or
+         (request.method == "DELETE" and request.url.path.startswith("/api/v1/database/resume/")))):
+        response = session_resetting_response(request)
+        response.headers[REQUEST_ID_HEADER] = request_id
+        return response
     response = await call_next(request)
     response.headers[REQUEST_ID_HEADER] = request_id
     return response
@@ -790,6 +847,7 @@ async def get_system_capabilities(request: Request):
             "max_queued_tasks": MAX_QUEUED_TASKS,
             "ocr_page_mode": OCR_PAGE_MODE,
             "session_ttl_seconds": SESSION_TTL_SECONDS,
+            "session_reset_supported": True,
         },
     )
 
@@ -854,6 +912,44 @@ async def release_browser_session(session_id: str, request: Request):
             "cleanup_after_seconds": SESSION_RELEASE_GRACE_SECONDS,
         },
     )
+
+
+def session_resetting_response(request: Request):
+    return error_response(request=request, status_code=409, msg="正在清空本次简历，请等待完成",
+                          error_type="SESSION_RESETTING", retryable=True)
+
+
+@app.post("/api/v1/session/{session_id}/reset")
+async def reset_browser_session(session_id: str, request: Request):
+    owner = active_session_id(request)
+    if not owner:
+        return session_required_response(request)
+    if owner != session_id:
+        return error_response(request=request, status_code=404, msg="临时会话不存在", error_type="SESSION_NOT_FOUND")
+    session = ACTIVE_SESSIONS[session_id]
+    session["resetting"] = True
+    persist_session_state()
+    try:
+        ready = await cleanup_session(session_id, keep_session=True)
+    except Exception as error:
+        logger.error(f"[批次重置失败] error_type={type(error).__name__}")
+        return error_response(request=request, status_code=503, msg="暂未完成清理，请继续查询",
+                              error_type="SESSION_RESET_INCOMPLETE", retryable=True)
+    return api_response(request=request, status_code=200 if ready else 202,
+        msg="已清空，可以上传新一批简历" if ready else "正在等待当前处理安全结束",
+        data={"session_id": session_id, "status": "ready" if ready else "resetting"})
+
+
+@app.get("/api/v1/session/{session_id}/reset")
+async def get_session_reset_status(session_id: str, request: Request):
+    owner = active_session_id(request)
+    if not owner:
+        return session_required_response(request)
+    if owner != session_id:
+        return error_response(request=request, status_code=404, msg="临时会话不存在", error_type="SESSION_NOT_FOUND")
+    return api_response(request=request, status_code=200, msg="清理状态已更新",
+        data={"session_id": session_id,
+              "status": "resetting" if ACTIVE_SESSIONS[session_id].get("resetting") else "ready"})
 
 
 async def extract_recalled_resume(filename: str) -> dict[str, Any]:
@@ -1347,6 +1443,8 @@ async def submit_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if ACTIVE_SESSIONS[session_id].get("resetting"):
+        return session_resetting_response(request)
     if any(b.get("session_id") == session_id and b.get("status") in {"queued", "running"}
            for b in ACTIVE_BATCHES.values()):
         return error_response(request=request, status_code=409, msg="简历仍在检查或入库中",
@@ -1664,7 +1762,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
     errors = []
 
     for saved_upload in saved_uploads:
-        if batch.get("upload_contract_version") == 2 and ACTIVE_SESSIONS.get(batch["session_id"], {}).get("closing"):
+        if batch.get("upload_contract_version") == 2 and any(ACTIVE_SESSIONS.get(batch["session_id"], {}).get(key) for key in ("closing", "resetting")):
             raise UploadValidationError("SESSION_EXPIRED")
         try:
             text = (S1Engine.extractor.extract_text(saved_upload.path)
@@ -1698,7 +1796,7 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
 
     indexed_uploads = []
     if text_uploads:
-        if batch.get("upload_contract_version") == 2 and ACTIVE_SESSIONS.get(batch["session_id"], {}).get("closing"):
+        if batch.get("upload_contract_version") == 2 and any(ACTIVE_SESSIONS.get(batch["session_id"], {}).get(key) for key in ("closing", "resetting")):
             raise UploadValidationError("SESSION_EXPIRED")
         texts = [text for _, text in text_uploads]
         doc_ids = [
