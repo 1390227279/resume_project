@@ -10,6 +10,8 @@ from fastapi import BackgroundTasks, HTTPException
 from test_gateway_contract import gateway, make_request, response_body, TEST_SESSION_ID
 from test_upload_v2 import isolated, anyio_backend, submit, upload, image
 
+REAL_PERSIST_RUNTIME_STATE = gateway.persist_runtime_state
+
 
 @pytest.fixture(autouse=True)
 def reset_locks(isolated, monkeypatch):
@@ -191,3 +193,66 @@ async def test_late_upload_body_cannot_enter_pool_after_reset_completed(isolated
         assert not gateway.ACTIVE_BATCHES
         _, fresh = await submit([upload("new.png",image())])
         assert fresh["succeeded"] == 1
+
+
+@pytest.mark.anyio
+async def test_reset_runtime_write_failure_stays_pending_and_restart_hides_old_results(isolated, monkeypatch):
+    monkeypatch.setattr(gateway, "RUNTIME_STATE_PATH", str(isolated / "runtime.json"))
+    monkeypatch.setattr(gateway, "persist_runtime_state", REAL_PERSIST_RUNTIME_STATE)
+    gateway.ACTIVE_TASKS["TASK_OLD"] = {
+        "session_id": TEST_SESSION_ID, "is_done": True, "status": "succeeded",
+        "result": {"top_candidates": [{"resume_id": "RESUME_OLD.pdf"}]},
+    }
+    gateway.persist_runtime_state()
+    original_save = gateway.save_runtime_state
+    with patch.object(gateway, "save_runtime_state", side_effect=OSError("disk full")):
+        response = await gateway.reset_browser_session(TEST_SESSION_ID, make_request("/reset"))
+    assert response.status_code == 503
+    assert response_body(response)["error"]["type"] == "SESSION_RESET_INCOMPLETE"
+    assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"] is True
+    gateway.ACTIVE_TASKS.clear()
+    gateway._restore_runtime_state()
+    gateway._restore_session_state()
+    assert "TASK_OLD" not in gateway.ACTIVE_TASKS
+    assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"] is True
+    assert await gateway.cleanup_session(TEST_SESSION_ID, keep_session=True)
+    assert not gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"]
+    assert original_save is gateway.save_runtime_state
+
+
+@pytest.mark.anyio
+async def test_reset_requires_durable_intent_before_deleting_files(isolated):
+    _, batch = await submit([upload("image.png", image())])
+    rid = batch["items"][0]["resume_id"]
+    with patch.object(gateway, "save_session_state", side_effect=OSError("disk full")):
+        response = await gateway.reset_browser_session(TEST_SESSION_ID, make_request("/reset"))
+    assert response.status_code == 503
+    assert (isolated / rid).exists()
+    assert gateway.RESUME_SESSION_OWNERS[rid] == TEST_SESSION_ID
+    assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"]
+    assert await gateway.cleanup_session(TEST_SESSION_ID, keep_session=True)
+
+
+@pytest.mark.anyio
+async def test_reset_final_session_write_failure_does_not_unlock(isolated, monkeypatch):
+    monkeypatch.setattr(gateway, "RUNTIME_STATE_PATH", str(isolated / "runtime.json"))
+    monkeypatch.setattr(gateway, "persist_runtime_state", REAL_PERSIST_RUNTIME_STATE)
+    gateway.ACTIVE_TASKS["TASK_OLD"] = {"session_id": TEST_SESSION_ID, "is_done": True, "status": "succeeded"}
+    gateway.persist_runtime_state()
+    save = gateway.save_session_state
+    calls = 0
+    def fail_ready(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("final write failed")
+        return save(*args, **kwargs)
+    with patch.object(gateway, "save_session_state", side_effect=fail_ready):
+        response = await gateway.reset_browser_session(TEST_SESSION_ID, make_request("/reset"))
+    assert response.status_code == 503
+    assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"]
+    gateway._restore_runtime_state()
+    gateway._restore_session_state()
+    assert not gateway.ACTIVE_TASKS
+    assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"]
+    assert await gateway.cleanup_session(TEST_SESSION_ID, keep_session=True)

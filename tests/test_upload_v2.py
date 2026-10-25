@@ -66,7 +66,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "S1_ENGINE_LOCK", asyncio.Lock())
     gateway.ACTIVE_SESSIONS[TEST_SESSION_ID] = {"last_seen": 1, "cleanup_after": None}
     monkeypatch.setattr(gateway, "RAW_RESUME_DIR", str(tmp_path))
-    monkeypatch.setattr(gateway, "persist_runtime_state", lambda: None)
+    monkeypatch.setattr(gateway, "persist_runtime_state", lambda **kwargs: None)
     for name, filename in (("OCR_BYPASS_PATH", "bypass.json"), ("RESUME_HASH_PATH", "hashes.json"),
                            ("SOURCE_FILENAME_MAP_PATH", "names.json"), ("SESSION_STATE_PATH", "session.json")):
         monkeypatch.setattr(gateway, name, str(tmp_path / filename))

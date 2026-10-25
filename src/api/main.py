@@ -217,7 +217,7 @@ class S1Engine:
     faiss_engine = None
 
 
-def persist_runtime_state() -> None:
+def persist_runtime_state(*, strict: bool = False) -> None:
     try:
         save_runtime_state(
             RUNTIME_STATE_PATH,
@@ -231,6 +231,8 @@ def persist_runtime_state() -> None:
             "[运行状态保存失败] "
             f"error_type={type(error).__name__}"
         )
+        if strict:
+            raise
 
 
 def update_task_record(task_id: str, **updates: Any) -> dict[str, Any]:
@@ -293,7 +295,7 @@ def _restore_runtime_state() -> None:
         persist_runtime_state()
 
 
-def persist_session_state() -> None:
+def persist_session_state(*, strict: bool = False) -> None:
     try:
         save_session_state(
             SESSION_STATE_PATH,
@@ -305,6 +307,8 @@ def persist_session_state() -> None:
             "[会话状态保存失败] "
             f"error_type={type(error).__name__}"
         )
+        if strict:
+            raise
 
 
 def _restore_session_state() -> None:
@@ -337,6 +341,7 @@ def _restore_session_state() -> None:
             "cleanup_after": cleanup_after,
             "resume_metadata": session.get("resume_metadata", {}),
             "resetting": bool(session.get("resetting", False)),
+            "closing": bool(session.get("closing", False)),
             "pool_generation": int(session.get("pool_generation", 0)),
         }
 
@@ -350,6 +355,13 @@ def _restore_session_state() -> None:
             if session_id in safe_sessions
         }
     )
+    # A durable cleanup intent wins over an older runtime snapshot after a crash.
+    pending_cleanup = {sid for sid, state in safe_sessions.items()
+                       if state.get("resetting") or state.get("closing")}
+    for records in (ACTIVE_TASKS, ACTIVE_BATCHES):
+        for record_id, record in list(records.items()):
+            if record.get("session_id") in pending_cleanup:
+                records.pop(record_id, None)
 
 
 def create_session_record() -> tuple[str, dict[str, Any]]:
@@ -429,6 +441,8 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
 
     if not keep_session:
         session["closing"] = True
+    # Do not delete anything until recovery can see the cleanup intent.
+    persist_session_state(strict=True)
     for task_id, task in list(ACTIVE_TASKS.items()):
         if task.get("session_id") == session_id and not task.get("is_done"):
             task["stop_requested"] = True
@@ -568,6 +582,11 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
         if pending_key[0] == session_id
     ]:
         PENDING_UPLOAD_HASHES.pop(pending_key, None)
+    for key in [key for key in EXTRACTION_CACHE if key[0] == session_id]:
+        EXTRACTION_CACHE.pop(key, None)
+    # Persist removal before publishing ready; failures keep the cleanup gate closed.
+    persist_runtime_state(strict=True)
+    pending_session = dict(session)
     if keep_session:
         created_at = session.get("created_at", time.time())
         cleanup_after = session.get("cleanup_after")
@@ -577,10 +596,13 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
                        resetting=False, pool_generation=generation)
     else:
         ACTIVE_SESSIONS.pop(session_id, None)
-    for key in [key for key in EXTRACTION_CACHE if key[0] == session_id]:
-        EXTRACTION_CACHE.pop(key, None)
-    persist_runtime_state()
-    persist_session_state()
+    try:
+        persist_session_state(strict=True)
+    except Exception:
+        session.clear()
+        session.update(pending_session)
+        ACTIVE_SESSIONS[session_id] = session
+        raise
     logger.info(f"[会话数据已清理] session_id={session_id}, retained={keep_session}")
     return True
 
@@ -942,7 +964,6 @@ async def reset_browser_session(session_id: str, request: Request):
     if not session.get("resetting"):
         session["pool_generation"] = session.get("pool_generation", 0) + 1
     session["resetting"] = True
-    persist_session_state()
     try:
         ready = await cleanup_session(session_id, keep_session=True)
     except Exception as error:
