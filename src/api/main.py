@@ -1531,6 +1531,19 @@ async def retry_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if ACTIVE_SESSIONS[session_id].get("resetting"):
+        return session_resetting_response(request)
+    superseded = superseded_write_response(session_id, request)
+    if superseded is not None:
+        return superseded
+    if any(b.get("session_id") == session_id and b.get("status") in {"queued", "running"}
+           for b in ACTIVE_BATCHES.values()):
+        return error_response(request=request, status_code=409, msg="简历仍在检查或入库中",
+                              error_type="UPLOAD_BATCH_RUNNING")
+    if any(t.get("session_id") == session_id and t.get("status") in {"queued", "running"}
+           for t in ACTIVE_TASKS.values()):
+        return error_response(request=request, status_code=409, msg="当前会话已有运行中的任务",
+                              error_type="TASK_ALREADY_RUNNING")
     source_task = ACTIVE_TASKS.get(task_id)
     if not session_owns_task(session_id, source_task):
         return error_response(

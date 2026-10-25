@@ -256,3 +256,19 @@ async def test_reset_final_session_write_failure_does_not_unlock(isolated, monke
     assert not gateway.ACTIVE_TASKS
     assert gateway.ACTIVE_SESSIONS[TEST_SESSION_ID]["resetting"]
     assert await gateway.cleanup_session(TEST_SESSION_ID, keep_session=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["queued", "running"])
+@pytest.mark.parametrize("kind,reason", [("batch", "UPLOAD_BATCH_RUNNING"), ("task", "TASK_ALREADY_RUNNING")])
+async def test_legacy_retry_respects_same_session_busy_gate(isolated, state, kind, reason):
+    gateway.ACTIVE_TASKS["TASK_FAILED"] = {"session_id": TEST_SESSION_ID, "status": "failed",
+        "is_done": True, "error": {"retryable": True}, "request": {"jd_text": "Engineer", "target_count": 5}}
+    records = gateway.ACTIVE_BATCHES if kind == "batch" else gateway.ACTIVE_TASKS
+    records["BUSY"] = {"session_id": TEST_SESSION_ID, "status": state}
+    background = BackgroundTasks()
+    response = await gateway.retry_task("TASK_FAILED", background, make_request("/retry"))
+    assert response.status_code == 409
+    assert response_body(response)["error"]["type"] == reason
+    assert not background.tasks
+    assert not any(task.get("retry_of") for task in gateway.ACTIVE_TASKS.values())
