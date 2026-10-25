@@ -103,6 +103,7 @@ def check_document(path, suffix, cfg):
         raise UploadValidationError("FILE_TOO_LARGE")
     if suffix == ".pdf":
         import fitz
+        from src.api.document_image import PDFRenderLimitError, pdf_render_dimensions
         try:
             with open(path, "rb") as source:
                 if source.read(5) != b"%PDF-":
@@ -110,6 +111,9 @@ def check_document(path, suffix, cfg):
             with fitz.open(path) as doc:
                 if not doc.is_pdf or doc.needs_pass or not len(doc):
                     raise ValueError("invalid PDF")
+                pdf_render_dimensions(doc)
+        except PDFRenderLimitError as error:
+            raise UploadValidationError(error.reason) from None
         except Exception:
             raise UploadValidationError("INVALID_PDF_FILE") from None
     else:
@@ -136,7 +140,11 @@ def check_document(path, suffix, cfg):
 
 def render_image(path, output_path):
     from PIL import Image, ImageOps
-    cfg = Limits(pixels=limit("RESUME_MAX_IMAGE_PIXELS", 40000000))
+    try:
+        file_mb = max(0, int(os.getenv("RESUME_MAX_FILE_SIZE_MB", "10"))) or 10
+    except ValueError:
+        file_mb = 10
+    cfg = Limits(file_bytes=file_mb * CHUNK, pixels=limit("RESUME_MAX_IMAGE_PIXELS", 40000000))
     check_document(path, Path(path).suffix.lower(), cfg)
     with Image.open(path) as source:
         image = ImageOps.exif_transpose(source).convert("RGBA")

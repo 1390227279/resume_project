@@ -267,6 +267,60 @@ def test_image_format_validation_and_render(isolated, format, suffix):
     with Image.open(target) as rendered: assert rendered.size == (32, 60) and rendered.mode == "RGB"
 
 
+@pytest.mark.anyio
+async def test_pdf_limits_rejected_before_indexing_in_direct_and_archive_uploads(isolated, monkeypatch):
+    with fitz.open() as doc:
+        for _ in range(13):
+            doc.new_page(width=100, height=100)
+        over_pages = doc.tobytes()
+    with fitz.open() as doc:
+        doc.new_page(width=4000, height=4000)
+        over_pixels = doc.tobytes()
+    _, batch = await submit([upload("many.pdf", over_pages),
+        upload("large.zip", archive([("huge.pdf", over_pixels)])), upload("valid.pdf", pdf())])
+    assert batch["succeeded"] == 1
+    assert batch["rejected_count"] == 2
+    assert {item["reason"] for item in batch["rejected"]} == {
+        "PDF_PAGE_LIMIT_EXCEEDED", "PDF_IMAGE_TOO_LARGE"}
+    assert len(gateway.S1Engine.faiss_engine.doc_ids) == 1
+
+
+def test_pdf_admission_and_render_share_configured_limits(isolated, monkeypatch):
+    monkeypatch.setenv("RESUME_PDF_MAX_PAGES", "2")
+    monkeypatch.setenv("RESUME_PDF_MAX_PIXELS", "80000")
+    source, target = isolated / "two.pdf", isolated / "render.png"
+    with fitz.open() as doc:
+        for _ in range(2):
+            doc.new_page(width=100, height=100)
+        doc.save(source)
+    upload_v2.check_document(source, ".pdf", upload_v2.Limits())
+    render_document(str(source), str(target))
+    with Image.open(target) as rendered:
+        assert rendered.size == (200, 400)
+    monkeypatch.setenv("RESUME_PDF_MAX_PIXELS", "79999")
+    with pytest.raises(upload_v2.UploadValidationError, match="PDF_IMAGE_TOO_LARGE"):
+        upload_v2.check_document(source, ".pdf", upload_v2.Limits())
+    with pytest.raises(ValueError, match="PDF长图尺寸超限"):
+        render_document(str(source), str(target))
+
+
+def test_image_render_uses_configured_file_limit(isolated, monkeypatch):
+    monkeypatch.setenv("RESUME_MAX_FILE_SIZE_MB", "20")
+    source, target = isolated / "large.bmp", isolated / "render.png"
+    Image.new("RGB", (2000, 2000), "white").save(source)
+    assert source.stat().st_size > 10 * upload_v2.CHUNK
+    upload_v2.check_document(source, ".bmp", replace(upload_v2.Limits(), file_bytes=20 * upload_v2.CHUNK))
+    render_document(str(source), str(target))
+    with Image.open(target) as rendered:
+        assert rendered.size == (2000, 2000)
+    monkeypatch.setenv("RESUME_MAX_FILE_SIZE_MB", "10")
+    # The gateway fixture deliberately isolates imports; assert the public reason,
+    # not exception identity across two isolated module instances.
+    with pytest.raises(ValueError, match="FILE_TOO_LARGE") as error:
+        render_document(str(source), str(target))
+    assert error.value.reason == "FILE_TOO_LARGE"
+
+
 def test_reject_multi_frame_and_wrong_signature(isolated):
     source = isolated / "multi.tiff"
     Image.new("RGB", (10, 10)).save(source, save_all=True, append_images=[Image.new("RGB", (10, 10))])
