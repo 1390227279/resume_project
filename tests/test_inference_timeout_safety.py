@@ -87,6 +87,30 @@ async def test_vision_timeout_exports_pending_identity(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("service", ["vision", "decision"])
+async def test_transport_loss_after_acceptance_also_quarantines(monkeypatch, service):
+    cls = ocr_client.AIModelClient
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, *args, **kwargs): raise httpx.ReadError("connection lost after acceptance")
+    monkeypatch.setattr(ocr_client.httpx, "AsyncClient", Client)
+    if service == "vision":
+        url = cls.S2_VISION_URL
+        with pytest.raises(ocr_client.AIModelServiceError) as raised:
+            await cls.call_vision_service("in-use.png", "disconnected")
+        assert raised.value.pending_inference == (url, "disconnected")
+    else:
+        url = cls.S3_DECISION_URL
+        with pytest.raises(ocr_client.AIModelServiceError):
+            await cls.call_decision_service("JD", "visible text", job_id="disconnected")
+    assert (url, "disconnected") in cls._pending_inference
+    with pytest.raises(ocr_client.AIModelServiceError, match="隔离"):
+        await cls.require_inference_available()
+
+
+@pytest.mark.anyio
 async def test_gateway_retains_image_until_cancel_is_confirmed(tmp_path, monkeypatch):
     # Same gateway fixture module used by existing model-free API tests.
     from test_gateway_contract import gateway

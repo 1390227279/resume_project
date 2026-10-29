@@ -75,6 +75,10 @@ class AIModelClient:
             ) from e
         except httpx.HTTPError as e:
             logger.error(f"[S2 网络异常] error_type={type(e).__name__}")
+            if not isinstance(e, httpx.ConnectError) and not await cls.drain_inference(cls.S2_VISION_URL, job_id):
+                error = AIModelServiceError("OCR 连接中断且推理未确认退出，模型已隔离")
+                error.pending_inference = (cls.S2_VISION_URL, job_id)
+                raise error from e
             raise AIModelServiceError(
                 "OCR 服务不可用",
                 error_type="OCR_SERVICE_UNAVAILABLE",
@@ -156,6 +160,8 @@ class AIModelClient:
 
         except httpx.HTTPError as e:
             logger.error(f"❌ [通信兵] S3 网络异常: error_type={type(e).__name__}")
+            if not isinstance(e, httpx.ConnectError) and not await cls.drain_inference(cls.S3_DECISION_URL, job_id):
+                raise AIModelServiceError("评分连接中断且推理未确认退出，模型已隔离") from e
             raise AIModelServiceError("决策模型服务不可用") from e
         except Exception as e:
             logger.error(f"❌ [通信兵] S3 响应解析异常: error_type={type(e).__name__}")
