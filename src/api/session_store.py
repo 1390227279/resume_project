@@ -56,28 +56,30 @@ def save_session_state(
     sessions: Mapping[str, Mapping[str, Any]],
     resume_owners: Mapping[str, str],
 ) -> None:
-    safe_sessions = {
-        session_id: dict(session)
-        for session_id, session in sessions.items()
-        if valid_session_id(session_id)
-    }
-    safe_owners = {
-        resume_id: session_id
-        for resume_id, session_id in resume_owners.items()
-        if (
-            isinstance(resume_id, str)
-            and resume_id.startswith("RESUME_")
-            and os.path.splitext(resume_id)[1].lower() in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
-            and session_id in safe_sessions
-        )
-    }
-    payload = {
-        "version": STATE_VERSION,
-        "sessions": safe_sessions,
-        "resume_owners": safe_owners,
-    }
-
     with _SAVE_LOCK:
+        # Snapshot only after acquiring the writer lock. A queued upload writer
+        # must observe a newer reset intent rather than overwrite it with an
+        # older snapshot captured while another writer was still committing.
+        safe_sessions = {
+            session_id: dict(session)
+            for session_id, session in sessions.items()
+            if valid_session_id(session_id)
+        }
+        safe_owners = {
+            resume_id: session_id
+            for resume_id, session_id in resume_owners.items()
+            if (
+                isinstance(resume_id, str)
+                and resume_id.startswith("RESUME_")
+                and os.path.splitext(resume_id)[1].lower() in {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+                and session_id in safe_sessions
+            )
+        }
+        payload = {
+            "version": STATE_VERSION,
+            "sessions": safe_sessions,
+            "resume_owners": safe_owners,
+        }
         parent_dir = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent_dir, exist_ok=True)
         temp_path = ""
