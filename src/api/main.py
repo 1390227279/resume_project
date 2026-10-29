@@ -1979,7 +1979,6 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
         OCR_BYPASS_RESUME_IDS.discard(resume_id)
         RESUME_SOURCE_FILENAMES.pop(resume_id, None)
         RESUME_FILE_HASHES.pop(resume_id, None)
-        RESUME_SESSION_OWNERS.pop(resume_id, None)
         try:
             os.remove(saved_upload.path)
         except FileNotFoundError:
@@ -1989,6 +1988,8 @@ def _process_upload_batch_sync(batch_id: str, saved_uploads: list[Any]):
                 f"[失败文件清理失败] batch_id={batch_id}, "
                 f"error_type={type(error).__name__}"
             )
+            continue
+        RESUME_SESSION_OWNERS.pop(resume_id, None)
 
     succeeded_count = len(successful_uploads)
     failed_count = len(unique_failed_uploads)
@@ -2026,7 +2027,6 @@ def _cleanup_unexpected_upload_batch(
         for resume_id in resume_ids:
             RESUME_SOURCE_FILENAMES.pop(resume_id, None)
             RESUME_FILE_HASHES.pop(resume_id, None)
-            RESUME_SESSION_OWNERS.pop(resume_id, None)
 
         save_ocr_bypass_ids(OCR_BYPASS_PATH, OCR_BYPASS_RESUME_IDS)
         if hasattr(S1Engine.faiss_engine, "save_index"):
@@ -2055,6 +2055,9 @@ def _cleanup_unexpected_upload_batch(
                 f"[异常批次文件清理失败] batch_id={batch_id}, "
                 f"error_type={type(cleanup_error).__name__}"
             )
+            continue
+        RESUME_SESSION_OWNERS.pop(saved_upload.internal_filename, None)
+    persist_session_state()
 
     batch = ACTIVE_BATCHES.get(batch_id)
     if batch is not None and batch.get("status") != "succeeded":

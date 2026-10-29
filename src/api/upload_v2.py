@@ -288,14 +288,22 @@ def process_sync(gateway, batch_id, sources, directory, cfg):
             suffix = Path(item["source_filename"]).suffix.lower()
             rid = "RESUME_" + uuid.uuid4().hex.upper() + suffix
             target = Path(gateway.RAW_RESUME_DIR) / rid
-            os.replace(path, target)
+            # Persist ownership intent before the file can leave staging. A
+            # crash after the move must not leave private raw data ownerless.
+            gateway.RESUME_SESSION_OWNERS[rid] = session_id
+            session_metadata[rid] = {key: item[key] for key in ("source_relative_path", "source_archive", "media_type")}
+            try:
+                gateway.persist_session_state(strict=True)
+                os.replace(path, target)
+            except Exception:
+                gateway.RESUME_SESSION_OWNERS.pop(rid, None)
+                session_metadata.pop(rid, None)
+                raise
             upload = SavedUpload(item["source_filename"], rid, str(target), target.stat().st_size, digest)
             saved.append(upload)
             known[digest] = rid
             item.update(resume_id=rid, status="queued")
             gateway.RESUME_SOURCE_FILENAMES[rid] = item["source_filename"]
-            gateway.RESUME_SESSION_OWNERS[rid] = session_id
-            session_metadata[rid] = {key: item[key] for key in ("source_relative_path", "source_archive", "media_type")}
         refresh_counts(batch)
         batch.update(total=len(saved), accepted_count=len(saved), total_is_final=True, phase="indexing")
         if saved:
