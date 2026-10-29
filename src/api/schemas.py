@@ -1,6 +1,7 @@
 from typing import Literal, List
 
 from pydantic import BaseModel, Field, field_validator
+from src.api.input_limits import validate_jd_text
 
 # ==========================================
 # 1. 前端输入请求模型
@@ -12,10 +13,7 @@ class TaskSubmitRequest(BaseModel):
     @field_validator("jd_text")
     @classmethod
     def validate_jd_text(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("岗位需求不能为空")
-        return value
+        return validate_jd_text(value)
 
 # ==========================================
 # 2. 客观简历特征模型 (S2 DeepSeek-VL 输出规范)

@@ -10,6 +10,7 @@ MAX_PLAUSIBLE_OCR_TEXT_CHARS = 12000
 
 
 SAFE_MODEL_MESSAGES = {
+    "MODEL_INPUT_TOO_LONG": "岗位或简历超过评分输入长度，请精简后重新提交",
     "MODEL_TIMEOUT": "模型服务请求超时",
     "MODEL_SERVICE_UNAVAILABLE": "模型服务不可用",
     "OCR_SERVICE_UNAVAILABLE": "OCR 服务不可用",

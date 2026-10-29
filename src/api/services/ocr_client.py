@@ -160,6 +160,14 @@ class AIModelClient:
 
         except httpx.HTTPError as e:
             logger.error(f"❌ [通信兵] S3 网络异常: error_type={type(e).__name__}")
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 422:
+                try:
+                    detail = e.response.json().get("detail", {})
+                except (ValueError, AttributeError):
+                    detail = {}
+                if isinstance(detail, dict) and detail.get("error_type") == "MODEL_INPUT_TOO_LONG":
+                    raise AIModelServiceError("岗位或简历超过评分输入长度，请精简后重新提交",
+                                              error_type="MODEL_INPUT_TOO_LONG", retryable=False) from e
             if not isinstance(e, httpx.ConnectError) and not await cls.drain_inference(cls.S3_DECISION_URL, job_id):
                 raise AIModelServiceError("评分连接中断且推理未确认退出，模型已隔离") from e
             raise AIModelServiceError("决策模型服务不可用") from e

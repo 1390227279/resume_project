@@ -44,14 +44,35 @@ class ResumeVectorizer:
         """
         if not texts:
             return torch.empty(0)
+        tokenizer = self.model.tokenizer
+        budget = self.model.max_seq_length - tokenizer.num_special_tokens_to_add(pair=False)
+        chunks, ranges = [], []
+        for text in texts:
+            tokens = tokenizer.encode(text, add_special_tokens=False, truncation=False, verbose=False)
+            start = len(chunks)
+            if len(tokens) <= budget:
+                chunks.append(text)
+            else:
+                for offset in range(0, len(tokens), budget):
+                    chunk = tokenizer.decode(tokens[offset:offset + budget], skip_special_tokens=False,
+                                             clean_up_tokenization_spaces=False)
+                    if len(tokenizer.encode(chunk, add_special_tokens=False, truncation=False, verbose=False)) > budget:
+                        raise ValueError("岗位文本无法安全分块，请精简异常字符后重试")
+                    chunks.append(chunk)
+            ranges.append((start, len(chunks)))
         with torch.no_grad():
             embeddings = self.model.encode(
-                texts, 
+                chunks,
                 batch_size=32, 
                 show_progress_bar=False, 
                 normalize_embeddings=True 
             )
-        return torch.tensor(embeddings, device=self.device)
+        vectors = torch.tensor(embeddings, device=self.device)
+        return torch.stack([
+            vectors[start] if end - start == 1 else
+            torch.nn.functional.normalize(vectors[start:end].mean(dim=0), dim=0)
+            for start, end in ranges
+        ])
 
     def encode_resumes(self, resumes: list[str], doc_ids: list[str]) -> tuple[list, list]:
         """

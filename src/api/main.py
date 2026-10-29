@@ -42,6 +42,7 @@ from src.api.model_contract import (
     combine_s2_results,
 )
 from src.api.schemas import TaskSubmitRequest, CandidateData
+from src.api.input_limits import MAX_JD_UTF8_BYTES
 from src.api.document_image import render_document
 from src.api import upload_v2
 
@@ -868,6 +869,7 @@ async def get_system_capabilities(request: Request):
             "max_file_size_mb": upload_v2.Limits.configured(upload_context()).file_bytes / upload_v2.CHUNK,
             "max_files_per_batch": upload_v2.Limits.configured(upload_context()).files,
             "target_count_min": 1,
+            "max_jd_utf8_bytes": MAX_JD_UTF8_BYTES,
             "target_count_max": 25,
             "task_timeout_seconds": TASK_TIMEOUT_SECONDS,
             "max_concurrent_tasks": MAX_CONCURRENT_TASKS,

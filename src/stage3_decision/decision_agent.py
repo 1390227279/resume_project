@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 import torch
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, model_validator, field_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -13,6 +13,7 @@ from qwen_matching_pilot import SYSTEM_PROMPT
 from src.api.model_contract import extract_first_json_object, validate_ai_evaluation_output, has_resume_facts
 from src.api.schemas import ParsedResumeSchema
 from src.api.inference_control import InferenceControl, controlled_inference
+from src.api.input_limits import validate_jd_text, ModelInputTooLongError, MAX_SCORING_INPUT_TOKENS
 
 BASE = str(ROOT / "models/qwen-7b-chat")
 ADAPTER = os.getenv("RESUME_QWEN_ADAPTER", str(ROOT / "training/tasks/resume_jd_scoring/runs/qwen_matching_v3_2500_continue_epoch2_v1_20261009_113224/best_adapter"))
@@ -46,6 +47,11 @@ class EvaluateRequest(BaseModel):
     parsed_resume: ParsedResumeSchema | None = None
     job_id: str = ""
 
+    @field_validator("jd_text")
+    @classmethod
+    def validate_jd(cls, value):
+        return validate_jd_text(value)
+
     @model_validator(mode="after")
     def content_required(self):
         if not self.jd_text.strip() or (self.parsed_resume is None and not self.resume_text.strip()):
@@ -62,8 +68,8 @@ def generate_model_response(messages, *, base=False, max_new_tokens=512):
     tokenizer = ModelEngine.tokenizer
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = tokenizer([text], return_tensors="pt")
-    if inputs.input_ids.shape[-1] > 8192:
-        raise ValueError("输入超过8192 token，请缩短岗位要求或简历")
+    if inputs.input_ids.shape[-1] > MAX_SCORING_INPUT_TOKENS:
+        raise ModelInputTooLongError("输入超过8192 token，请缩短岗位要求或简历")
     inputs = inputs.to(ModelEngine.device)
     with (ModelEngine.model.disable_adapter() if base else nullcontext()), torch.inference_mode():
         output = ModelEngine.model.generate(**inputs, max_new_tokens=max_new_tokens,
@@ -98,6 +104,8 @@ def evaluate_sync(req):
                     raise ValueError("EMPTY_RESUME")
                 parsed = recovered
                 extraction_source = "base_json_recovery"
+            except ModelInputTooLongError:
+                raise
             except (ValueError, TypeError):
                 pass
         scoring = EvaluateRequest(jd_text=req.jd_text, resume_text=req.resume_text, parsed_resume=parsed)
@@ -108,6 +116,8 @@ def evaluate_sync(req):
             CONTROL.check(req.job_id)
             data = parse_model_response(generate_model_response(messages))
             source = "lora"
+        except ModelInputTooLongError:
+            raise
         except ValueError as exc:
             CONTROL.check(req.job_id)
             reason = str(exc)
@@ -126,6 +136,8 @@ async def evaluate_candidate(req: EvaluateRequest):
     try:
         return {"code":200, "data":await controlled_inference(CONTROL, req.job_id, evaluate_sync, req)}
     except Exception as exc:
+        if isinstance(exc, ModelInputTooLongError):
+            raise HTTPException(422, detail={"error_type": "MODEL_INPUT_TOO_LONG", "message": str(exc)}) from exc
         raise HTTPException(422 if isinstance(exc, ValueError) else 500,
             detail="评分输出无效或输入超限" if isinstance(exc, ValueError) else "评分模型服务异常") from exc
 
