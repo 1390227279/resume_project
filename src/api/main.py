@@ -2203,15 +2203,13 @@ async def delete_database_resume(resume_id: str, request: Request):
             msg="简历ID不合法",
             error_type="VALIDATION_ERROR",
         )
-    if any(
-        task.get("session_id") == session_id
-        and task.get("status") in {"queued", "running"}
-        for task in ACTIVE_TASKS.values()
-    ) or any(
-        batch.get("session_id") == session_id
-        and batch.get("status") in {"queued", "running"}
-        for batch in ACTIVE_BATCHES.values()
-    ):
+    def session_busy():
+        return any(
+            item.get("session_id") == session_id and item.get("status") in {"queued", "running"}
+            for records in (ACTIVE_TASKS, ACTIVE_BATCHES) for item in records.values()
+        )
+
+    if session_busy():
         return error_response(
             request=request,
             status_code=409,
@@ -2220,6 +2218,18 @@ async def delete_database_resume(resume_id: str, request: Request):
         )
 
     async with S1_ENGINE_LOCK:
+        # State may change while another session owns the global S1 lock.
+        # No await separates this recheck from the mutation below.
+        if active_session_id(request) != session_id:
+            return session_required_response(request)
+        if ACTIVE_SESSIONS[session_id].get("resetting"):
+            return session_resetting_response(request)
+        superseded = superseded_write_response(session_id, request)
+        if superseded is not None:
+            return superseded
+        if session_busy():
+            return error_response(request=request, status_code=409,
+                msg="系统正在处理任务，请结束后再删除简历", error_type="DATABASE_BUSY")
         indexed_ids = set(getattr(S1Engine.faiss_engine, "doc_ids", []))
         resume_path = os.path.join(RAW_RESUME_DIR, resume_id)
         exists = (

@@ -14,7 +14,7 @@ Baseline: bc518f1. Date: 2026-10-29. Scope: M2–M5 only. Preserve the existing 
 | Task | Files | Gate | Status |
 |---|---|---|---|
 | T1 JD contract | input_limits.py, schemas.py, vectorizer.py, decision_agent.py, ocr_client.py, candidate_processing.py, main.py capabilities, new JD regressions | Full backend suite | Complete: 230 passed + 2 subtests; test_jd_input_contract.py checks byte boundaries, full-tail pooling and nonretryable typed errors. |
-| T2 Delete locking | main.py deletion, new deletion interleaving tests | Full backend suite | Pending |
+| T2 Delete locking | main.py deletion, new deletion interleaving tests | Full backend suite | Complete: 239 passed + 2 subtests; test_delete_interleaving.py covers queued/running tasks/uploads, expiry/reset/generation changes and unrelated sessions. |
 | T3 Durable upload admission | upload_v2.py, new interrupted-admission tests | Full backend suite | Pending |
 | T4 Atomic index recovery | faiss_engine.py, main.py startup/rollback discovery, new persistence/recovery tests | Full backend suite | Pending |
 
