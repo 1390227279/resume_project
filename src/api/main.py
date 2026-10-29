@@ -5,6 +5,7 @@ import os
 import tempfile
 import shutil
 import time
+import threading
 from types import SimpleNamespace
 from datetime import datetime, timezone
 import fitz  # PyMuPDF
@@ -224,28 +225,43 @@ def recall_snapshot_exists() -> bool:
     return os.path.isfile(FAISS_INDEX_PATH) or os.path.isfile(FAISS_INDEX_PATH + ".meta.json")
 
 
+PERSISTENCE_SAVE_LOCK = threading.RLock()
+PERSISTENCE_FAILURES: set[str] = set()
+
+
+class StatePersistenceError(OSError):
+    pass
+
+
+def storage_unavailable_response(request: Request):
+    return error_response(request=request, status_code=503,
+        msg="状态存储不可用，请等待存储恢复后查询；不要重复提交",
+        error_type="PERSISTENCE_UNAVAILABLE", retryable=False)
+
+
 def persist_runtime_state(*, strict: bool = False) -> None:
-    try:
-        save_runtime_state(
-            RUNTIME_STATE_PATH,
-            ACTIVE_TASKS,
-            ACTIVE_BATCHES,
-            max_tasks=MAX_PERSISTED_TASKS,
-            max_batches=MAX_PERSISTED_TASKS,
-        )
-    except Exception as error:
-        logger.error(
-            "[运行状态保存失败] "
-            f"error_type={type(error).__name__}"
-        )
-        if strict:
-            raise
+    with PERSISTENCE_SAVE_LOCK:
+        try:
+            save_runtime_state(RUNTIME_STATE_PATH, ACTIVE_TASKS, ACTIVE_BATCHES,
+                               max_tasks=MAX_PERSISTED_TASKS, max_batches=MAX_PERSISTED_TASKS)
+            PERSISTENCE_FAILURES.discard("runtime")
+        except Exception as error:
+            PERSISTENCE_FAILURES.add("runtime")
+            logger.error(f"[运行状态保存失败] error_type={type(error).__name__}")
+            if strict:
+                raise StatePersistenceError("状态存储不可用") from error
 
 
 def update_task_record(task_id: str, **updates: Any) -> dict[str, Any]:
     task = ACTIVE_TASKS[task_id]
-    task.update(updates)
-    persist_runtime_state()
+    with PERSISTENCE_SAVE_LOCK:
+        task.update(updates)
+        try:
+            persist_runtime_state(strict=True)
+        except Exception as error:
+            task.update(status="failed", is_done=True, results=[], msg="状态保存失败，任务未完成",
+                        error={"type": "PERSISTENCE_UNAVAILABLE", "message": "状态保存失败，任务未完成", "retryable": False})
+            raise StatePersistenceError("状态存储不可用") from error
     return task
 
 
@@ -303,19 +319,22 @@ def _restore_runtime_state() -> None:
 
 
 def persist_session_state(*, strict: bool = False) -> None:
-    try:
-        save_session_state(
-            SESSION_STATE_PATH,
-            ACTIVE_SESSIONS,
-            RESUME_SESSION_OWNERS,
-        )
-    except Exception as error:
-        logger.error(
-            "[会话状态保存失败] "
-            f"error_type={type(error).__name__}"
-        )
-        if strict:
-            raise
+    with PERSISTENCE_SAVE_LOCK:
+        try:
+            save_session_state(SESSION_STATE_PATH, ACTIVE_SESSIONS, RESUME_SESSION_OWNERS)
+            PERSISTENCE_FAILURES.discard("session")
+        except Exception as error:
+            PERSISTENCE_FAILURES.add("session")
+            logger.error(f"[会话状态保存失败] error_type={type(error).__name__}")
+            if strict:
+                raise StatePersistenceError("状态存储不可用") from error
+
+
+def retry_pending_state() -> None:
+    if "runtime" in PERSISTENCE_FAILURES:
+        persist_runtime_state()
+    if "session" in PERSISTENCE_FAILURES:
+        persist_session_state()
 
 
 def _restore_session_state() -> None:
@@ -380,7 +399,11 @@ def create_session_record() -> tuple[str, dict[str, Any]]:
         "cleanup_after": None,
     }
     ACTIVE_SESSIONS[session_id] = session
-    persist_session_state()
+    try:
+        persist_session_state(strict=True)
+    except Exception:
+        ACTIVE_SESSIONS.pop(session_id, None)
+        raise
     return session_id, session
 
 
@@ -392,7 +415,7 @@ def touch_session(session_id: str, *, persist: bool = False) -> bool:
     session["last_seen"] = time.time()
     session["cleanup_after"] = None
     if persist or cleanup_was_scheduled:
-        persist_session_state()
+        persist_session_state(strict=True)
     return True
 
 
@@ -617,6 +640,7 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
 async def session_cleanup_loop() -> None:
     while True:
         await asyncio.sleep(SESSION_CLEANUP_INTERVAL_SECONDS)
+        await asyncio.to_thread(retry_pending_state)
         now = time.time()
         expired_session_ids = [
             session_id
@@ -830,6 +854,11 @@ async def handle_unexpected_error(request: Request, exc: Exception):
     )
 
 
+@app.exception_handler(StatePersistenceError)
+async def handle_storage_error(request: Request, exc: StatePersistenceError):
+    return storage_unavailable_response(request)
+
+
 @app.get("/api/v1/system/health")
 async def get_system_health(request: Request):
     recall_ready = all(
@@ -840,7 +869,10 @@ async def get_system_health(request: Request):
             S1Engine.faiss_engine,
         )
     )
-    services = await collect_service_status(recall_ready)
+    services = dict(await collect_service_status(recall_ready))
+    storage_failed = bool(PERSISTENCE_FAILURES)
+    if storage_failed:
+        services["gateway"] = "down"
     is_healthy = all(status == "up" for status in services.values())
     status_code = 200 if is_healthy else 503
     health_data = {
@@ -851,9 +883,9 @@ async def get_system_health(request: Request):
         return error_response(
             request=request,
             status_code=503,
-            msg="部分服务不可用",
-            error_type="MODEL_SERVICE_UNAVAILABLE",
-            retryable=True,
+            msg="状态存储不可用" if storage_failed else "部分服务不可用",
+            error_type="PERSISTENCE_UNAVAILABLE" if storage_failed else "MODEL_SERVICE_UNAVAILABLE",
+            retryable=not storage_failed,
             data=health_data,
         )
     return api_response(
@@ -934,10 +966,15 @@ async def release_browser_session(session_id: str, request: Request):
             msg="临时会话不存在或已过期",
             error_type="SESSION_NOT_FOUND",
         )
+    previous_deadline = session.get("cleanup_after")
     session["cleanup_after"] = (
         time.time() + SESSION_RELEASE_GRACE_SECONDS
     )
-    persist_session_state()
+    try:
+        persist_session_state(strict=True)
+    except Exception:
+        session["cleanup_after"] = previous_deadline
+        raise
     return api_response(
         request=request,
         status_code=202,
@@ -1335,6 +1372,9 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
             candidate_errors=candidate_failures,
         )
 
+    except StatePersistenceError:
+        # update_task_record has already published an explicit failed in-memory state.
+        pass
     except AIModelServiceError as e:
         logger.error(
             f"❌ [流水线模型服务异常] error_type={e.error_type}"
@@ -1402,6 +1442,8 @@ async def run_pipeline_controlled(
                     raise
             else:
                 await pipeline_worker(task_id, jd_text, target_count)
+    except StatePersistenceError:
+        logger.error(f"[任务状态存储失败] task_id={task_id}")
     except asyncio.TimeoutError:
         logger.error(f"[任务总超时] task_id={task_id}")
         update_task_record(
@@ -1462,7 +1504,11 @@ def create_task_record(
         },
     }
     ACTIVE_TASKS[task_id] = task
-    persist_runtime_state()
+    try:
+        persist_runtime_state(strict=True)
+    except Exception:
+        ACTIVE_TASKS.pop(task_id, None)
+        raise
     return task_id, task
 
 @app.get("/api/v1/resume/{resume_id}/pdf")
@@ -1495,6 +1541,8 @@ async def submit_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     if ACTIVE_SESSIONS[session_id].get("resetting"):
         return session_resetting_response(request)
     superseded = superseded_write_response(session_id, request)
@@ -1548,6 +1596,8 @@ async def retry_task(
     session_id = active_session_id(request)
     if session_id is None:
         return session_required_response(request)
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     if ACTIVE_SESSIONS[session_id].get("resetting"):
         return session_resetting_response(request)
     superseded = superseded_write_response(session_id, request)
@@ -1745,6 +1795,8 @@ async def get_task_result(task_id: str, request: Request):
             msg="任务不存在",
             error_type="TASK_NOT_FOUND",
         )
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     if task.get("status") in {"failed", "cancelled"}:
         task_error = task.get("error") or {}
         error_type = task_error.get("type", "INTERNAL_ERROR")
@@ -1753,6 +1805,7 @@ async def get_task_result(task_id: str, request: Request):
             "MODEL_SERVICE_UNAVAILABLE": 503,
             "TASK_INTERRUPTED": 503,
             "TASK_CANCELLED": 409,
+            "PERSISTENCE_UNAVAILABLE": 503,
         }.get(error_type, 500)
         return error_response(
             request=request,
@@ -1768,6 +1821,7 @@ async def get_task_result(task_id: str, request: Request):
             msg="任务未完成",
             error_type="TASK_NOT_READY",
         )
+    await run_local_work(lambda: persist_runtime_state(strict=True))
     return api_response(
         request=request,
         status_code=200,
@@ -2146,6 +2200,10 @@ async def get_batch_status(batch_id: str, request: Request):
             msg="入库批次不存在",
             error_type="BATCH_NOT_FOUND",
         )
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
+    if batch.get("status") == "succeeded":
+        await run_local_work(lambda: persist_runtime_state(strict=True))
     return api_response(
         request=request,
         status_code=200,
@@ -2384,6 +2442,10 @@ async def upload_database(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
 ):
+    if active_session_id(request) is None:
+        return session_required_response(request)
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     return await upload_v2.receive(upload_context(), request, background_tasks, files)
 
 
