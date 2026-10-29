@@ -2118,6 +2118,22 @@ async def process_upload_batch(batch_id: str, saved_uploads: list[Any]):
                     PENDING_UPLOAD_HASHES.pop(pending_key, None)
 
 
+@app.get("/api/v1/database/upload-request/{request_id}")
+async def get_upload_request_status(request_id: str, request: Request):
+    session_id = active_session_id(request)
+    if session_id is None:
+        return session_required_response(request)
+    if not upload_v2.valid_request_id(request_id):
+        return error_response(request=request, status_code=422,
+            msg="上传请求编号不合法", error_type="INVALID_UPLOAD_REQUEST_ID")
+    for batch_id, batch in ACTIVE_BATCHES.items():
+        if session_owns_batch(session_id, batch) and batch.get("upload_request_id") == request_id:
+            return await get_batch_status(batch_id, request)
+    return error_response(request=request, status_code=404,
+        msg="尚未找到本会话上传请求记录，请稍后查询；这不表示服务器未接收文件",
+        error_type="UPLOAD_REQUEST_NOT_FOUND")
+
+
 @app.get("/api/v1/database/batch/{batch_id}")
 async def get_batch_status(batch_id: str, request: Request):
     session_id = active_session_id(request)

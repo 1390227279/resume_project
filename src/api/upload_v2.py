@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -19,6 +20,10 @@ MEDIA = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 IMAGE_FORMATS = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP",
                  "image/bmp": "BMP", "image/tiff": "TIFF"}
 CHUNK = 1024 * 1024
+
+
+def valid_request_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
 def limit(name, default):
@@ -51,7 +56,7 @@ class Limits:
 
 def capabilities(gateway):
     cfg = Limits.configured(gateway)
-    return {"upload_contract_version": 2,
+    return {"upload_contract_version": 2, "upload_request_recovery_supported": True,
             "accepted_file_types": list(dict.fromkeys(MEDIA.values())) + ["application/zip"],
             "accepted_file_extensions": list(MEDIA) + [".zip"],
             "archive_limits": {"enabled": True, "max_archive_size_mb": cfg.archive_bytes // CHUNK,
@@ -384,6 +389,15 @@ async def receive(gateway, request, background_tasks, files):
     superseded = gateway.superseded_write_response(session_id, request)
     if superseded is not None:
         return superseded
+    request_id = request.headers.get("x-upload-request-id")
+    if request_id is not None:
+        if not valid_request_id(request_id):
+            return gateway.error_response(request=request, status_code=422,
+                msg="上传请求编号不合法", error_type="INVALID_UPLOAD_REQUEST_ID")
+        if any(batch.get("session_id") == session_id and batch.get("upload_request_id") == request_id
+               for batch in gateway.ACTIVE_BATCHES.values()):
+            return gateway.error_response(request=request, status_code=409,
+                msg="上传请求已存在，请查询原请求状态", error_type="UPLOAD_REQUEST_ALREADY_EXISTS")
     cfg = Limits.configured(gateway)
     batch_id = "BATCH_" + uuid.uuid4().hex[:12].upper()
     batch = {"status": "running", "phase": "inspecting", "session_id": session_id,
@@ -394,12 +408,17 @@ async def receive(gateway, request, background_tasks, files):
              "duplicate_count": 0, "total_is_final": False}
     # Register before the first await so cleanup cannot remove an in-flight upload.
     gateway.ACTIVE_BATCHES[batch_id] = batch
-    root = Path(gateway.RAW_RESUME_DIR)
-    root.mkdir(parents=True, exist_ok=True)
-    directory = tempfile.mkdtemp(prefix=".upload-", dir=root)
-    batch["_staging_name"] = Path(directory).name
+    if request_id is not None:
+        batch["upload_request_id"] = request_id
+    directory = None
     sources, rejected, total_bytes, scheduled = [], [], 0, False
     try:
+        root = Path(gateway.RAW_RESUME_DIR)
+        root.mkdir(parents=True, exist_ok=True)
+        directory = tempfile.mkdtemp(prefix=".upload-", dir=root)
+        batch["_staging_name"] = Path(directory).name
+        if request_id is not None:
+            gateway.persist_runtime_state(strict=True)
         for upload in files:
             superseded = gateway.superseded_write_response(session_id, request)
             if superseded is not None:
@@ -447,7 +466,7 @@ async def receive(gateway, request, background_tasks, files):
                 msg="所有文件均被拒绝", error_type="VALIDATION_ERROR", details=rejected)
         refresh_counts(batch)
         batch["status"] = "queued"
-        gateway.persist_runtime_state()
+        gateway.persist_runtime_state(strict=request_id is not None)
         background_tasks.add_task(run_batch, gateway, batch_id, sources, directory, cfg)
         scheduled = True
         return gateway.api_response(request=request, status_code=202,
@@ -458,8 +477,15 @@ async def receive(gateway, request, background_tasks, files):
             if hasattr(upload, "close"):
                 await upload.close()
         if not scheduled:
-            gateway.ACTIVE_BATCHES.pop(batch_id, None)
-            shutil.rmtree(directory, ignore_errors=True)
+            if request_id is not None:
+                batch.update(status="failed", phase="completed", total_is_final=True)
+                refresh_counts(batch)
+                batch["errors"].append({"filename": "", "reason": "UPLOAD_NOT_ACCEPTED"})
+                gateway.persist_runtime_state()
+            else:
+                gateway.ACTIVE_BATCHES.pop(batch_id, None)
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
 
 
 def cleanup_staging(gateway, batch):
