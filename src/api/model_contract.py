@@ -154,8 +154,12 @@ def normalize_s2_output(data: Any, *, require_facts: bool = False) -> S2Extracti
         raw_value = data.get("raw_text", data.get("text"))
         if isinstance(raw_value, str):
             raw_text = raw_value
+        elif direct_resume is not None and require_facts:
+            raw_text = ""
         else:
             raw_text = json.dumps(data, ensure_ascii=False)
+    elif direct_resume is not None and require_facts:
+        raw_text = ""
     elif data is None:
         raw_text = ""
     else:

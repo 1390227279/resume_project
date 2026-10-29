@@ -52,7 +52,10 @@ class AIModelClient:
 
                 data = result.get("data")
                 if result.get("code") == 200 and data is not None:
-                    return normalize_s2_output(data, require_facts=True)
+                    extraction = normalize_s2_output(data, require_facts=True)
+                    if extraction.parsed_resume is None and not extraction.raw_text.strip():
+                        raise AIModelServiceError("未提取到可见简历事实", error_type="MODEL_INVALID_RESPONSE", retryable=False)
+                    return extraction
                 logger.error(f"[S2 业务失败] code={result.get('code')}")
                 raise AIModelServiceError(
                     "OCR 服务返回失败",

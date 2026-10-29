@@ -23,6 +23,8 @@ def evaluation():
 def test_empty_direct_json_does_not_count_as_extraction(value):
     assert normalize_s2_output(value, require_facts=True).parsed_resume is None
     assert normalize_s2_output(json.dumps(value), require_facts=True).parsed_resume is None
+    assert normalize_s2_output(value, require_facts=True).raw_text == ""
+    assert normalize_s2_output(json.dumps(value), require_facts=True).raw_text == ""
 
 
 def test_minimal_real_fact_remains_usable():
@@ -80,6 +82,23 @@ async def test_production_vision_client_rejects_empty_details_and_keeps_raw(monk
     assert result.parsed_resume is None
     assert result.parse_source == "qwen_fallback"
     assert result.raw_text == "Visible Python experience"
+
+
+@pytest.mark.anyio
+async def test_fact_free_vision_without_raw_is_explicit_failure(monkeypatch):
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return {"code": 200, "data": ParsedResumeSchema().model_dump()}
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, *args, **kwargs): return Response()
+    monkeypatch.setattr(ocr_client.AIModelClient, "_pending_inference", {})
+    monkeypatch.setattr(ocr_client.httpx, "AsyncClient", Client)
+    with pytest.raises(ocr_client.AIModelServiceError) as raised:
+        await ocr_client.AIModelClient.call_vision_service("model-free.png")
+    assert raised.value.error_type == "MODEL_INVALID_RESPONSE"
+    assert raised.value.retryable is False
 
 
 @pytest.mark.anyio
