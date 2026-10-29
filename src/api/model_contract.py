@@ -38,17 +38,19 @@ class S2ExtractionResult:
     extraction_source: str = ""
 
 
+def _has_nonblank_text(item: Any) -> bool:
+    if isinstance(item, str):
+        return bool(item.strip())
+    if isinstance(item, dict):
+        return any(_has_nonblank_text(part) for part in item.values())
+    if isinstance(item, list):
+        return any(_has_nonblank_text(part) for part in item)
+    return False
+
+
 def has_resume_facts(value: Any) -> bool:
     """Structural validity alone does not prove any visible fact was extracted."""
-    def nonblank(item: Any) -> bool:
-        if isinstance(item, str):
-            return bool(item.strip())
-        if isinstance(item, dict):
-            return any(nonblank(part) for part in item.values())
-        if isinstance(item, list):
-            return any(nonblank(part) for part in item)
-        return False
-    return isinstance(value, dict) and any(nonblank(value.get(field)) for field in PARSED_RESUME_FIELDS)
+    return isinstance(value, dict) and any(_has_nonblank_text(value.get(field)) for field in PARSED_RESUME_FIELDS)
 
 
 def _json_objects(text: str) -> Iterable[dict[str, Any]]:
@@ -154,7 +156,7 @@ def normalize_s2_output(data: Any, *, require_facts: bool = False) -> S2Extracti
         raw_value = data.get("raw_text", data.get("text"))
         if isinstance(raw_value, str):
             raw_text = raw_value
-        elif direct_resume is not None and require_facts:
+        elif require_facts:
             raw_text = ""
         else:
             raw_text = json.dumps(data, ensure_ascii=False)
@@ -164,6 +166,16 @@ def normalize_s2_output(data: Any, *, require_facts: bool = False) -> S2Extracti
         raw_text = ""
     else:
         raw_text = str(data)
+
+    if require_facts and not isinstance(data, (dict, str)):
+        raw_text = ""
+    if require_facts and isinstance(data, str):
+        try:
+            decoded = json.loads(data)
+        except (ValueError, TypeError):
+            decoded = None
+        if isinstance(decoded, (dict, list)) and not _has_nonblank_text(decoded):
+            raw_text = ""
 
     return S2ExtractionResult(
         parse_source=QWEN_FALLBACK_SOURCE,

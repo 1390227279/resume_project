@@ -17,6 +17,10 @@ def evaluation():
 
 
 @pytest.mark.parametrize("value", [
+    [],
+    {},
+    {"parsed_resume": {}},
+    {"basics": {}, "work": []},
     ParsedResumeSchema().model_dump(),
     {"basics": {}, "work": [{}], "education": [], "projects": [], "skills": [{"keywords": [" "]}]},
 ])
@@ -85,10 +89,13 @@ async def test_production_vision_client_rejects_empty_details_and_keeps_raw(monk
 
 
 @pytest.mark.anyio
-async def test_fact_free_vision_without_raw_is_explicit_failure(monkeypatch):
+@pytest.mark.parametrize("value", [
+    ParsedResumeSchema().model_dump(), {}, {"parsed_resume": {}}, {"basics": {}, "work": []}, "{}", []
+])
+async def test_fact_free_vision_without_raw_is_explicit_failure(monkeypatch, value):
     class Response:
         def raise_for_status(self): pass
-        def json(self): return {"code": 200, "data": ParsedResumeSchema().model_dump()}
+        def json(self): return {"code": 200, "data": value}
     class Client:
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
