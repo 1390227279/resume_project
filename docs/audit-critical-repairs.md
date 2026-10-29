@@ -33,3 +33,9 @@ This fence is held by the running gateway. Do not restart just the gateway to by
 A normalized extraction must contain at least one nonblank string in the known resume fields. Empty arrays, empty objects, whitespace and default-filled structure do not count. This is a minimal evidence check, not a claim that a single contact field makes the whole resume complete. Empty V3 attempts continue through the existing short retry and raw OCR chain. Empty Base extraction leaves the original raw text intact for scoring. A successful raw-only evaluation may still carry an empty details placeholder, explicitly marked `extraction_source=raw_text`.
 
 The legacy Ollama normalization helper retains its structural-only default for compatibility with its existing tests. The production HTTP OCR client explicitly requires facts; the production V3 router and Base recovery independently apply the same check. Existing tests were not weakened or removed.
+
+## Final priority-group verification (2026-10-29)
+
+Range: ce4fa20..7f9154a. Independent review: PASS for the three scoped acceptance criteria. Full backend gate: 223 tests and 2 subtests passed; baseline 196 and 2 subtests. Nine isolated behavior mutations were killed, none survived. The review caught malformed empty JSON being serialized as raw evidence; the final repair rejects that edge while preserving explicit visible raw text and the legacy helper default. Read/transport failures after request acceptance also use bounded cancellation and quarantine.
+
+Production deployment, actual GPU inference and the remaining full-audit findings are not covered by this priority-group PASS. No service was restarted. The older DEVELOPMENT.md describes a superseded architecture; its deployment and force-stop examples are not current operating instructions.
