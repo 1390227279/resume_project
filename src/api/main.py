@@ -2388,5 +2388,9 @@ async def upload_database(
     return await upload_v2.receive(upload_context(), request, background_tasks, files)
 
 
+def gateway_bind_host() -> str:
+    return os.getenv("RESUME_GATEWAY_HOST", "").strip() or "127.0.0.1"
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=gateway_bind_host(), port=8000)

@@ -49,7 +49,7 @@ wait_ready() {
 }
 wait_ready http://127.0.0.1:8001/health "${pids[0]}"
 wait_ready http://127.0.0.1:8002/health "${pids[1]}"
-nohup "$APP_PY" -m uvicorn src.api.main:app --host "${RESUME_GATEWAY_HOST:-0.0.0.0}" --port 8000 >logs/gateway_integrated.log 2>&1 &
+nohup "$APP_PY" -m uvicorn src.api.main:app --host "${RESUME_GATEWAY_HOST:-127.0.0.1}" --port 8000 >logs/gateway_integrated.log 2>&1 &
 pids+=("$!"); printf '%s\n' "$!" >run/gateway.pid
 wait_ready http://127.0.0.1:8000/api/v1/system/health "${pids[2]}"
 ok=true
