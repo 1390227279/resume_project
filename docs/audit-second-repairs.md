@@ -33,3 +33,7 @@ Version-2 FAISS metadata will carry the serialized vectors and ID map together. 
 The committed version-2 snapshot is `<index_path>.meta.json`, containing base64-serialized FAISS bytes, dimension and anonymous IDs in one atomic file replacement. New empty installations need no standalone `<index_path>` binary. Only `FAISSEngine.load_index` should read snapshots; direct `faiss.read_index(index_path)` is the legacy binary interface and will not read the new format. No current runtime consumer uses that direct interface.
 
 Existing version-1 pairs remain readable. Saving a recovered legacy index produces a version-2 snapshot without touching its old binary. Existing documents and snapshots have not been migrated or deleted during this repair. A corrupt/missing member in a persisted legacy pair or a corrupt version-2 snapshot stops gateway startup with an explicit recovery error; it does not silently rebuild an empty pool.
+
+## Final independent verification
+
+Range bc518f1..5fb6091: PASS, four acceptance criteria covered by exact test assertions. Full backend gate independently passed 252 tests plus 2 subtests (baseline 223 plus 2). Final isolated behavior sensor killed 11 of 11 mutations with no surviving fault. The earlier WordPiece round-trip gap was fixed and reverified using original character slices. No existing tests were deleted, skipped or weakened. No service restart, model-weight loading, real-user data operation or live migration took place. Source changes require a later safe service restart to become active.
