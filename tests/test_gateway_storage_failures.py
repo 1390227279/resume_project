@@ -167,6 +167,23 @@ async def test_cleanup_loop_retries_only_dirty_state_without_replaying_work(stat
     assert gateway.ACTIVE_PIPELINE_TASKS == {}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["task", "batch"])
+async def test_publication_rechecks_other_store_failure_during_runtime_checkpoint(state, kind):
+    gateway.ACTIVE_TASKS["TASK_ONE"] = {"status": "succeeded", "session_id": TEST_SESSION_ID, "results": []}
+    gateway.ACTIVE_BATCHES["BATCH_ONE"] = {"status": "succeeded", "session_id": TEST_SESSION_ID,
+        "total": 1, "processed": 1, "succeeded": 1, "failed": 0, "errors": []}
+    state.session.side_effect = OSError("session disk failure during runtime publication")
+    state.runtime.side_effect = lambda *args, **kwargs: gateway.persist_session_state()
+    if kind == "task":
+        response = await gateway.get_task_result("TASK_ONE", make_request("/result"))
+    else:
+        response = await gateway.get_batch_status("BATCH_ONE", make_request("/batch"))
+    assert response.status_code == 503
+    assert response_body(response)["error"]["type"] == "PERSISTENCE_UNAVAILABLE"
+    assert gateway.PERSISTENCE_FAILURES == {"session"}
+
+
 def test_save_and_health_flags_are_serialized_so_old_success_cannot_clear_new_failure(state):
     first_entered, release, second_entered = threading.Event(), threading.Event(), threading.Event()
     calls = 0

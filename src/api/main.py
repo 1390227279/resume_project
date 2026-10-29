@@ -1830,6 +1830,8 @@ async def get_task_result(task_id: str, request: Request):
             error_type="TASK_NOT_READY",
         )
     await run_local_work(lambda: persist_runtime_state(strict=True))
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     return api_response(
         request=request,
         status_code=200,
@@ -2212,6 +2214,8 @@ async def get_batch_status(batch_id: str, request: Request):
         return storage_unavailable_response(request)
     if batch.get("status") == "succeeded":
         await run_local_work(lambda: persist_runtime_state(strict=True))
+    if PERSISTENCE_FAILURES:
+        return storage_unavailable_response(request)
     return api_response(
         request=request,
         status_code=200,
