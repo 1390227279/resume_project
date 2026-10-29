@@ -1,5 +1,7 @@
 import json
 import os
+import base64
+import tempfile
 from typing import Dict, List
 
 import faiss
@@ -55,8 +57,7 @@ class FAISSEngine:
         parent_dir = os.path.dirname(os.path.abspath(index_path))
         os.makedirs(parent_dir, exist_ok=True)
         metadata_path = self._metadata_path(index_path)
-        index_temp_path = f"{index_path}.tmp"
-        metadata_temp_path = f"{metadata_path}.tmp"
+        metadata_temp_path = ""
 
         cpu_index = (
             faiss.index_gpu_to_cpu(self.index)
@@ -64,21 +65,25 @@ class FAISSEngine:
             else self.index
         )
         metadata = {
-            "version": 1,
+            "version": 2,
             "dimension": self.dimension,
             "doc_ids": list(self.doc_ids),
+            "index_data": base64.b64encode(faiss.serialize_index(cpu_index).tobytes()).decode("ascii"),
         }
 
         try:
-            faiss.write_index(cpu_index, index_temp_path)
-            with open(metadata_temp_path, "w", encoding="utf-8") as metadata_file:
+            # Vectors and IDs share one commit point. Never overwrite the
+            # legacy binary before committing the new self-contained snapshot.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent_dir,
+                                             prefix=".faiss_snapshot_", suffix=".tmp", delete=False) as metadata_file:
+                metadata_temp_path = metadata_file.name
                 json.dump(metadata, metadata_file, ensure_ascii=True)
-            os.replace(index_temp_path, index_path)
+                metadata_file.flush()
+                os.fsync(metadata_file.fileno())
             os.replace(metadata_temp_path, metadata_path)
         finally:
-            for temp_path in (index_temp_path, metadata_temp_path):
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+            if metadata_temp_path and os.path.exists(metadata_temp_path):
+                os.remove(metadata_temp_path)
 
         logger.info(
             f"💾 [S1] FAISS 索引已持久化，向量数量: {self.index.ntotal}"
@@ -87,15 +92,21 @@ class FAISSEngine:
     def load_index(self, index_path: str) -> None:
         """恢复索引并校验维度、向量数量和匿名内部 ID 映射。"""
         metadata_path = self._metadata_path(index_path)
-        if not os.path.isfile(index_path) or not os.path.isfile(metadata_path):
+        if not os.path.isfile(metadata_path):
             raise FileNotFoundError("FAISS 索引或元数据文件不存在")
 
-        cpu_index = faiss.read_index(index_path)
         with open(metadata_path, "r", encoding="utf-8") as metadata_file:
             metadata = json.load(metadata_file)
 
         doc_ids = metadata.get("doc_ids")
-        if metadata.get("version") != 1:
+        if metadata.get("version") == 2:
+            payload = base64.b64decode(metadata.get("index_data", ""), validate=True)
+            cpu_index = faiss.deserialize_index(np.frombuffer(payload, dtype=np.uint8))
+        elif metadata.get("version") == 1:
+            if not os.path.isfile(index_path):
+                raise FileNotFoundError("FAISS 索引文件不存在")
+            cpu_index = faiss.read_index(index_path)
+        else:
             raise ValueError("不支持的 FAISS 元数据版本")
         if metadata.get("dimension") != self.dimension or cpu_index.d != self.dimension:
             raise ValueError("FAISS 索引维度与运行配置不一致")

@@ -219,6 +219,11 @@ class S1Engine:
     faiss_engine = None
 
 
+def recall_snapshot_exists() -> bool:
+    # Version 2 commits vectors and IDs in the metadata snapshot itself.
+    return os.path.isfile(FAISS_INDEX_PATH) or os.path.isfile(FAISS_INDEX_PATH + ".meta.json")
+
+
 def persist_runtime_state(*, strict: bool = False) -> None:
     try:
         save_runtime_state(
@@ -523,7 +528,7 @@ async def _cleanup_session_locked(session_id: str, *, keep_session: bool = False
                 f"[会话数据清理失败] session_id={session_id}, "
                 f"error_type={type(error).__name__}"
             )
-            if os.path.isfile(FAISS_INDEX_PATH):
+            if recall_snapshot_exists():
                 try:
                     S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
                 except Exception:
@@ -692,7 +697,7 @@ async def lifespan(app: FastAPI):
 
     index_loaded = False
     try:
-        if hasattr(S1Engine.faiss_engine, 'load_index') and os.path.exists(FAISS_INDEX_PATH):
+        if hasattr(S1Engine.faiss_engine, 'load_index') and recall_snapshot_exists():
             S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
             index_loaded = True
             logger.info("✅ [主网关] 已成功从本地磁盘恢复历史 FAISS 向量库！")
@@ -703,6 +708,7 @@ async def lifespan(app: FastAPI):
             f"❌ [主网关] 恢复 FAISS 索引失败: "
             f"error_type={type(e).__name__}"
         )
+        raise RuntimeError("历史召回索引恢复失败，已停止启动以保护候选池；请检查或恢复索引快照") from e
 
     try:
         OCR_BYPASS_RESUME_IDS.clear()
@@ -2295,7 +2301,7 @@ async def delete_database_resume(resume_id: str, request: Request):
             )
             if file_moved and os.path.isfile(tombstone_path):
                 os.replace(tombstone_path, resume_path)
-            if os.path.isfile(FAISS_INDEX_PATH):
+            if recall_snapshot_exists():
                 try:
                     S1Engine.faiss_engine.load_index(FAISS_INDEX_PATH)
                 except Exception:
