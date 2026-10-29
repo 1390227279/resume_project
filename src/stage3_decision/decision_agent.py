@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "training/tasks/resume_jd_scoring/scripts"))
 from qwen_matching_pilot import SYSTEM_PROMPT
-from src.api.model_contract import extract_first_json_object, validate_ai_evaluation_output
+from src.api.model_contract import extract_first_json_object, validate_ai_evaluation_output, has_resume_facts
 from src.api.schemas import ParsedResumeSchema
 from src.api.inference_control import InferenceControl, controlled_inference
 
@@ -93,7 +93,10 @@ def evaluate_sync(req):
                     base=True, max_new_tokens=3072))
                 if not isinstance(value, dict) or not {"basics","work","education","projects","skills"} <= value.keys():
                     raise ValueError("INVALID_RESUME")
-                parsed = ParsedResumeSchema.model_validate(value, strict=True)
+                recovered = ParsedResumeSchema.model_validate(value, strict=True)
+                if not has_resume_facts(recovered.model_dump()):
+                    raise ValueError("EMPTY_RESUME")
+                parsed = recovered
                 extraction_source = "base_json_recovery"
             except (ValueError, TypeError):
                 pass

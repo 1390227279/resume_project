@@ -38,6 +38,19 @@ class S2ExtractionResult:
     extraction_source: str = ""
 
 
+def has_resume_facts(value: Any) -> bool:
+    """Structural validity alone does not prove any visible fact was extracted."""
+    def nonblank(item: Any) -> bool:
+        if isinstance(item, str):
+            return bool(item.strip())
+        if isinstance(item, dict):
+            return any(nonblank(part) for part in item.values())
+        if isinstance(item, list):
+            return any(nonblank(part) for part in item)
+        return False
+    return isinstance(value, dict) and any(nonblank(value.get(field)) for field in PARSED_RESUME_FIELDS)
+
+
 def _json_objects(text: str) -> Iterable[dict[str, Any]]:
     decoder = json.JSONDecoder()
     for index, character in enumerate(text):
@@ -127,10 +140,10 @@ def _direct_resume_candidate(value: Any) -> dict[str, Any] | None:
         return None
 
 
-def normalize_s2_output(data: Any) -> S2ExtractionResult:
+def normalize_s2_output(data: Any, *, require_facts: bool = False) -> S2ExtractionResult:
     """将新旧 S2 响应统一成直接 JSON 或 Qwen 回退两种内部结果。"""
     direct_resume = _direct_resume_candidate(data)
-    if direct_resume is not None:
+    if direct_resume is not None and (not require_facts or has_resume_facts(direct_resume)):
         return S2ExtractionResult(
             parse_source=DIRECT_JSON_SOURCE,
             parsed_resume=direct_resume,
@@ -157,7 +170,7 @@ def normalize_s2_output(data: Any) -> S2ExtractionResult:
 
 def validate_parsed_resume_output(value: Any) -> dict[str, Any]:
     parsed_resume = _direct_resume_candidate(value)
-    if parsed_resume is None:
+    if parsed_resume is None or not has_resume_facts(parsed_resume):
         raise ValueError("模型输出缺少完整 ParsedResume")
     return parsed_resume
 

@@ -14,7 +14,7 @@ Baseline: ce4fa20. Scope: C1 session persistence ordering, C2 bounded inference 
 |---|---|---|
 | T1 Snapshot ordering | Complete | tests/test_session_snapshot_concurrency.py:42–51 checks the durable reset flag, generation and owners after a forced competing-writer interleaving; session/reset subset: 19 passed. |
 | T2 Bounded drain and quarantine | Complete | tests/test_inference_timeout_safety.py covers deadline return, both-model fencing, unreachable cancellation, retained image bytes and confirmed cleanup/recovery; full backend gate: 203 passed plus 2 subtests. |
-| T3 Evidence-preserving extraction | Pending | Must cover empty direct JSON, empty Base recovery and successful raw-only scoring. |
+| T3 Evidence-preserving extraction | Complete | tests/test_extraction_evidence.py checks empty/whitespace rejection, minimal true evidence, original raw text retained in the scoring prompt, raw-only response compatibility, and all three OCR attempts; targeted subset: 23 passed. |
 
 ## Gates
 
@@ -27,3 +27,9 @@ Remaining full-audit findings are tracked in the local user-facing review dated 
 HTTP inference timeout requests cancellation for at most 30 additional seconds. If completion cannot be established, both model clients are fenced because they share one GPU. Candidate processing fails explicitly instead of waiting forever or overlapping a second model call. A subsequent model request probes the old cancel endpoint; only an explicit `done: true` lifts the fence and removes retained OCR input directories. Network failure alone does not authorize cleanup.
 
 This fence is held by the running gateway. Do not restart just the gateway to bypass it while model workers still run; inspect/restart the project workers together if cancellation cannot recover. Retained temporary inputs must not be manually deleted until the corresponding worker exits. No automatic process killing or model restart is introduced.
+
+## Extraction evidence policy
+
+A normalized extraction must contain at least one nonblank string in the known resume fields. Empty arrays, empty objects, whitespace and default-filled structure do not count. This is a minimal evidence check, not a claim that a single contact field makes the whole resume complete. Empty V3 attempts continue through the existing short retry and raw OCR chain. Empty Base extraction leaves the original raw text intact for scoring. A successful raw-only evaluation may still carry an empty details placeholder, explicitly marked `extraction_source=raw_text`.
+
+The legacy Ollama normalization helper retains its structural-only default for compatibility with its existing tests. The production HTTP OCR client explicitly requires facts; the production V3 router and Base recovery independently apply the same check. Existing tests were not weakened or removed.

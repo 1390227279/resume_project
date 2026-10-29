@@ -12,6 +12,7 @@ from src.api.model_contract import (
     validate_parsed_resume_output,
 )
 from src.utils.logger import logger
+from src.api.schemas import ParsedResumeSchema
 
 
 class AIModelServiceError(RuntimeError):
@@ -51,7 +52,7 @@ class AIModelClient:
 
                 data = result.get("data")
                 if result.get("code") == 200 and data is not None:
-                    return normalize_s2_output(data)
+                    return normalize_s2_output(data, require_facts=True)
                 logger.error(f"[S2 业务失败] code={result.get('code')}")
                 raise AIModelServiceError(
                     "OCR 服务返回失败",
@@ -120,11 +121,17 @@ class AIModelClient:
                         )
                     }
                     if parsed_resume is None:
-                        validated_data["parsed_resume"] = (
-                            validate_parsed_resume_output(
+                        if data.get("extraction_source") == "raw_text":
+                            # Raw-only scoring intentionally has no extracted
+                            # detail. Do not mistake that placeholder for OCR
+                            # success, nor reject an otherwise valid raw score.
+                            validated_data["parsed_resume"] = ParsedResumeSchema.model_validate(
+                                data.get("parsed_resume"), strict=True
+                            ).model_dump()
+                        else:
+                            validated_data["parsed_resume"] = validate_parsed_resume_output(
                                 data.get("parsed_resume")
                             )
-                        )
                     for key in ("scoring_source", "extraction_source", "fallback_reason"):
                         validated_data[key] = data.get(key, "")
                     logger.info("S3评分输出校验通过")

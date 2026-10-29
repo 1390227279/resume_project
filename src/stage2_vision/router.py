@@ -10,6 +10,7 @@ from evaluate_baseline import load_config, install_generation_guard
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from src.api.inference_control import InferenceControl, controlled_inference
+from src.api.model_contract import has_resume_facts
 
 ADAPTER = os.getenv("RESUME_OCR_ADAPTER", str(ROOT / "training/tasks/resume_json_extraction/outputs/v3_final/extraction_v3_3000_replay_v1_20260830_122017/checkpoint-epoch-2"))
 CONFIG = ROOT / "training/tasks/resume_json_extraction/configs/task_v3_3000_final.yaml"
@@ -55,7 +56,7 @@ def extract_sync(path, job_id=""):
             attempts.append(kind)
             if kind != "raw_text":
                 resume, diagnostics = recover_resume(output)
-                if resume is not None:
+                if resume is not None and has_resume_facts(resume):
                     return {"parsed_resume":resume, "raw_text":"", "extraction_source":kind,
                         "diagnostics":diagnostics, "attempts":attempts}
             elif output.strip():
