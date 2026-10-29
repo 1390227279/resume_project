@@ -1,5 +1,7 @@
 from typing import Any
 import asyncio
+import shutil
+import uuid
 
 import httpx
 
@@ -25,6 +27,10 @@ class AIModelServiceError(RuntimeError):
 
 
 class AIModelClient:
+    DRAIN_TIMEOUT_SECONDS = 30.0
+    # A timed-out HTTP request does not prove its GPU worker has stopped.
+    # Both models share one GPU, so any unresolved worker fences both services.
+    _pending_inference: dict[tuple[str, str], set[str]] = {}
     S2_VISION_URL = "http://127.0.0.1:8002/v1/extract_resume"
     S3_DECISION_URL = "http://127.0.0.1:8001/v1/evaluate"
 
@@ -34,6 +40,8 @@ class AIModelClient:
         兼容 S2 纯文本和直接 JSON 响应，统一转成内部解析结果。
         """
         logger.info("👉 [通信兵] 正向 8002 端口发送内部图片")
+        await cls.require_inference_available()
+        job_id = job_id or uuid.uuid4().hex
         payload = {"image_path": image_path, "job_id":job_id}
         try:
             async with httpx.AsyncClient() as client:
@@ -53,7 +61,10 @@ class AIModelClient:
             raise
         except httpx.TimeoutException as e:
             logger.error(f"[S2 请求超时] error_type={type(e).__name__}")
-            await cls.drain_inference(cls.S2_VISION_URL, job_id)
+            if not await cls.drain_inference(cls.S2_VISION_URL, job_id):
+                error = AIModelServiceError("OCR 推理尚未退出，模型已隔离，请稍后检查")
+                error.pending_inference = (cls.S2_VISION_URL, job_id)
+                raise error from e
             raise AIModelServiceError(
                 "OCR 服务请求超时",
                 error_type="MODEL_TIMEOUT",
@@ -84,6 +95,8 @@ class AIModelClient:
         直接 JSON 路径发送 ParsedResume + JD；回退路径发送 OCR 文本 + JD。
         """
         operation = "深度评估" if parsed_resume is not None else "信息抽取 + 深度评估"
+        await cls.require_inference_available()
+        job_id = job_id or uuid.uuid4().hex
         logger.info(f"👉 [通信兵] 正在呼叫 8001 端口执行 {operation}")
         
         payload = {
@@ -124,7 +137,8 @@ class AIModelClient:
             raise
         except httpx.TimeoutException as e:
             logger.error(f"❌ [通信兵] S3 请求超时: error_type={type(e).__name__}")
-            await cls.drain_inference(cls.S3_DECISION_URL, job_id)
+            if not await cls.drain_inference(cls.S3_DECISION_URL, job_id):
+                raise AIModelServiceError("评分推理尚未退出，模型已隔离，请稍后检查") from e
             raise AIModelServiceError(
                 "决策模型请求超时",
                 error_type="MODEL_TIMEOUT",
@@ -142,23 +156,48 @@ class AIModelClient:
             ) from e
 
     @classmethod
-    async def drain_inference(cls, service_url: str, job_id: str) -> None:
-        if not job_id:
-            return
+    async def _inference_done(cls, service_url: str, job_id: str) -> bool:
         url = service_url.rsplit("/v1/", 1)[0] + "/v1/cancel/" + job_id
-        async with httpx.AsyncClient(timeout=10) as client:
-            while True:
+        try:
+            async with httpx.AsyncClient(timeout=2) as client:
+                response = await client.post(url)
+                response.raise_for_status()
+                return response.json().get("done") is True
+        except (httpx.HTTPError, ValueError, AttributeError):
+            # An unreachable cancel endpoint is not proof that its worker exited.
+            return False
+
+    @classmethod
+    def retain_inference_workspace(cls, pending: tuple[str, str], directory: str) -> None:
+        cls._pending_inference.setdefault(pending, set()).add(directory)
+
+    @classmethod
+    async def require_inference_available(cls) -> None:
+        for pending, directories in list(cls._pending_inference.items()):
+            if not await cls._inference_done(*pending):
+                raise AIModelServiceError("旧推理尚未确认退出，模型暂时隔离")
+            for directory in directories:
                 try:
-                    response = await client.post(url)
-                    response.raise_for_status()
-                    if response.json().get("done"):
-                        return
-                except httpx.ConnectError:
-                    # The local worker process has exited, so it no longer uses files.
-                    return
-                except (httpx.HTTPError, ValueError):
+                    shutil.rmtree(directory)
+                except FileNotFoundError:
                     pass
+            cls._pending_inference.pop(pending, None)
+
+    @classmethod
+    async def drain_inference(cls, service_url: str, job_id: str) -> bool:
+        if not job_id:
+            return True
+
+        async def wait_done():
+            while True:
+                if await cls._inference_done(service_url, job_id):
+                    return True
                 await asyncio.sleep(1)
+        try:
+            return await asyncio.wait_for(wait_done(), timeout=cls.DRAIN_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            cls._pending_inference.setdefault((service_url, job_id), set())
+            return False
 
     @classmethod
     async def cancel_inference(cls, job_id: str) -> None:

@@ -13,7 +13,7 @@ Baseline: ce4fa20. Scope: C1 session persistence ordering, C2 bounded inference 
 | Task | Status | Evidence |
 |---|---|---|
 | T1 Snapshot ordering | Complete | tests/test_session_snapshot_concurrency.py:42–51 checks the durable reset flag, generation and owners after a forced competing-writer interleaving; session/reset subset: 19 passed. |
-| T2 Bounded drain and quarantine | Pending | Must cover stuck, completed, transient error and recovery without loading models. |
+| T2 Bounded drain and quarantine | Complete | tests/test_inference_timeout_safety.py covers deadline return, both-model fencing, unreachable cancellation, retained image bytes and confirmed cleanup/recovery; full backend gate: 203 passed plus 2 subtests. |
 | T3 Evidence-preserving extraction | Pending | Must cover empty direct JSON, empty Base recovery and successful raw-only scoring. |
 
 ## Gates
@@ -21,3 +21,9 @@ Baseline: ce4fa20. Scope: C1 session persistence ordering, C2 bounded inference 
 Backend: `python -m pytest tests -q -p no:cacheprovider` in the resume_backend environment. Baseline: 196 tests plus 2 subtests. No existing assertions may be weakened or removed. Fresh independent review and isolated fault injection follow the final task.
 
 Remaining full-audit findings are tracked in the local user-facing review dated 2026-10-29. Completion of this priority group does not mean that all audit findings are fixed.
+
+## Model timeout operation
+
+HTTP inference timeout requests cancellation for at most 30 additional seconds. If completion cannot be established, both model clients are fenced because they share one GPU. Candidate processing fails explicitly instead of waiting forever or overlapping a second model call. A subsequent model request probes the old cancel endpoint; only an explicit `done: true` lifts the fence and removes retained OCR input directories. Network failure alone does not authorize cleanup.
+
+This fence is held by the running gateway. Do not restart just the gateway to bypass it while model workers still run; inspect/restart the project workers together if cancellation cannot recover. Retained temporary inputs must not be manually deleted until the corresponding worker exits. No automatic process killing or model restart is introduced.

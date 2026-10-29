@@ -3,6 +3,7 @@ import asyncio
 import uuid
 import os
 import tempfile
+import shutil
 import time
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -995,15 +996,24 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
                     source_filename=RESUME_SOURCE_FILENAMES.get(filename, filename))
     pdf_path = os.path.join(RAW_RESUME_DIR, filename)
     native = S1Engine.extractor.extract_text(pdf_path) if filename.lower().endswith(".pdf") else ""
-    with tempfile.TemporaryDirectory(prefix="resume-document-") as directory:
+    directory = tempfile.mkdtemp(prefix="resume-document-")
+    retained = False
+    try:
         image_path = os.path.join(directory, "document.png")
         render_document(pdf_path, image_path)
         try:
             extraction = await AIModelClient.call_vision_service(image_path, job_id=filename)
-        except AIModelServiceError:
+        except AIModelServiceError as error:
+            pending = getattr(error, "pending_inference", None)
+            if pending is not None:
+                AIModelClient.retain_inference_workspace(pending, directory)
+                retained = True
             if not native.strip():
                 raise
             extraction = S2ExtractionResult(parse_source=QWEN_FALLBACK_SOURCE, raw_text=native)
+    finally:
+        if not retained:
+            shutil.rmtree(directory)
     if extraction.parsed_resume is None and not extraction.raw_text.strip():
         raise AIModelServiceError("未识别到有效简历内容", retryable=False)
     value = {"resume_id": filename, "source_filename": RESUME_SOURCE_FILENAMES.get(filename, filename),
