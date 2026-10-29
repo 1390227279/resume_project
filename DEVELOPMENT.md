@@ -1,473 +1,119 @@
-# 🛠️ Nexus Core 团队开发手册
+# 简历结构化与筛选系统开发手册
 
-> 本文档面向 Nexus Core 智能简历筛选系统的所有开发者。  
-> 涵盖环境搭建、项目架构、日常开发流程、调试技巧和常见问题。
+更新：2026-10-29。本文替代2026-06-02版的双卡、Ollama、条带OCR、跳过检查启动与开发热重载说明。历史研究脚本不作为正式部署入口。
 
----
+## 1. 正式系统
 
-## 目录
-
-1. [项目架构速览](#一项目架构速览)
-2. [环境搭建 (WSL/Docker)](#二环境搭建)
-3. [日常开发流程](#三日常开发流程)
-4. [脚本使用说明](#四脚本使用说明)
-5. [API 接口速查](#五api-接口速查)
-6. [日志与调试](#六日志与调试)
-7. [测试指南](#七测试指南)
-8. [常见问题 (FAQ)](#八常见问题)
-9. [编码规范](#九编码规范)
-
----
-
-## 一、项目架构速览
-
-```
-resume_project/
-├── configs/
-│   ├── system_config.yaml       # GPU 分配、阈值配置
-│   └── prompt_templates.yaml    # Prompt 模板库（待重新启用）
-├── scripts/
-│   ├── start_all.sh             # 一键启动（支持 --dev 开发模式）
-│   ├── stop_engines.sh          # 一键停止（支持 --force 强制模式）
-│   ├── check_gpu.py             # GPU 探测脚本
-│   ├── debug_ocr.py             # OCR 质量诊断工具
-│   ├── download_models.py       # BGE 向量模型下载
-│   └── download_qwen.py         # Qwen 决策模型下载
-├── src/
-│   ├── api/                     # 主网关 (端口 8000)
-│   │   ├── main.py              # FastAPI 应用 + 流水线调度
-│   │   ├── schemas.py           # Pydantic 数据契约
-│   │   └── services/
-│   │       └── ocr_client.py    # S2/S3 微服务 HTTP 客户端
-│   ├── stage1_recall/           # 向量检索层
-│   │   ├── extractor.py         # PDF 文本提取 (PyMuPDF)
-│   │   ├── vectorizer.py        # BGE 向量化 + 分块编码
-│   │   ├── faiss_engine.py      # FAISS 索引 + Max-Pooling 去重
-│   │   ├── pipeline_demo.py     # S1 端到端交互测试
-│   │   └── contrastive_sft.py   # [待实现] 对比学习微调
-│   ├── stage2_vision/           # 视觉 OCR 引擎 (端口 8002)
-│   │   ├── router.py            # FastAPI 路由 + Base64 转发
-│   │   ├── vlm_inference.py     # Ollama DeepSeek-OCR 推理核心
-│   │   ├── vlm_server.py        # Uvicorn 启动入口
-│   │   └── lora_sft.py          # [待实现] LoRA 微调
-│   ├── stage3_decision/         # 决策大脑 (端口 8001)
-│   │   ├── decision_agent.py    # Qwen 联合抽取+打分服务
-│   │   └── dpo_alignment.py     # [待实现] DPO 去歧视对齐
-│   └── utils/
-│       ├── logger.py            # 日志系统 (RotatingFileHandler)
-│       └── gpu_monitor.py       # VRAM 监控与自动回收
-└── DEVELOPMENT.md               # 本文档
-```
-
-### 三阶段流水线
-
-```
-HR 提交 JD
-    │
-    ▼
-┌──────────────────────┐
-│ S1 主网关 (8000)      │  BGE + FAISS 向量召回 Top-K 简历
-│ GPU-0                │
-└──────┬───────────────┘
-       │ 简历 ID 列表
-       ▼
-┌──────────────────────┐
-│ S2 视觉引擎 (8002)    │  Ollama Docker (deepseek-ocr)
-│ CPU (Docker)         │  PDF → 图片条带 → OCR 纯文本
-└──────┬───────────────┘
-       │ 简历纯文本
-       ▼
-┌──────────────────────┐
-│ S3 决策大脑 (8001)    │  Qwen-7B 本地推理
-│ GPU-1                │  信息抽取 + 六维评估 → JSON
-└──────┬───────────────┘
-       │
-       ▼
-   排序后的候选人列表 (SSE 流式推送到前端)
-```
-
-### 关键技术决策
-
-| 决定 | 原因 |
-|------|------|
-| S2 用 Ollama Docker 而非本地 GPU | 简化部署，deepseek-ocr 模型经 Ollama 优化 |
-| S2 只做 OCR，不做结构化 | 职责单一，结构化交给更强的 S3 |
-| S3 同时做抽取+评估 | 一次推理完成两项任务，减少网络开销 |
-| 简历分块+Max-Pooling | 长简历截断问题，一简历多块只取最高分 |
-
----
-
-## 二、环境搭建
-
-### 2.1 硬件要求
-
-| 最低 | 推荐 |
-|------|------|
-| Python 3.10+ | Python 3.10+ |
-| 16GB 系统内存 | 32GB+ |
-| NVIDIA GPU 16GB 显存 ×1 | 双卡 V100 32GB / RTX 4090 24GB ×2 |
-| Docker (仅 S2 OCR) | Docker |
-
-### 2.2 WSL2 环境初始化
-
-```bash
-# 1. 克隆项目
-cd ~
-git clone <仓库地址> resume_project
-cd resume_project
-
-# 2. 创建并激活 Conda 环境
-conda create -n resume_backend python=3.10 -y
-conda activate resume_backend
-
-# 3. 安装 Python 依赖
-pip install -r requirements.txt
-
-# 4. 创建数据目录
-mkdir -p data/raw_resumes data/vector_db logs run
-
-# 5. 下载模型权重
-python scripts/download_models.py     # BGE 向量模型 (~400MB)
-python scripts/download_qwen.py       # Qwen2.5-7B (~15GB)
-
-# 6. 启动 Ollama Docker（S2 视觉引擎）
-docker pull ollama/ollama
-docker run -d --name ollama_s2 -p 11434:11434 ollama/ollama
-docker exec ollama_s2 ollama pull deepseek-ocr
-
-# 7. 验证 GPU 可用
-python scripts/check_gpu.py
-```
-
-### 2.3 模型版本对照
-
-| 组件 | 模型 | 实际权重 | 大小 |
-|------|------|----------|------|
-| S1 向量化 | BGE-small-zh-v1.5 | models/bge-small-zh-v1.5/ | ~400MB |
-| S2 OCR | DeepSeek-OCR (Ollama) | Docker 容器内 | ~3GB |
-| S3 决策 | Qwen2.5-7B-Instruct | models/qwen-7b-chat/ | ~15GB |
-
----
-
-## 三、日常开发流程
-
-### 3.1 推荐的开发工作流
-
-```bash
-# 1. 激活环境
-conda activate resume_backend
-
-# 2. 开发模式启动（前台运行 + 热重载）
-bash scripts/start_all.sh --dev
-
-# 此时：
-#   - S2/S3 在后台运行，日志写入 logs/，可通过 tail -f 查看
-#   - 主网关在前台运行，修改 src/api/ 代码自动重载
-#   - 按 Ctrl+C 一键停止所有服务
-```
-
-### 3.2 修改代码后
-
-| 改动位置 | 是否需要重启 |
-|-----------|-------------|
-| `src/api/main.py` | 不需要（Uvicorn --reload 自动） |
-| `src/api/schemas.py` | 不需要 |
-| `src/stage2_vision/` | 需要重启 S2 |
-| `src/stage3_decision/` | 需要重启 S3 |
-| `src/stage1_recall/` | 被主网关加载，需要重启主网关 |
-| `configs/` | 需要重启相应服务 |
-
-### 3.3 只改某个引擎时
-
-```bash
-# 只重启 S2
-fuser -k 8002/tcp
-nohup python src/stage2_vision/vlm_server.py > logs/s2_restart.log 2>&1 &
-
-# 只重启 S3
-fuser -k 8001/tcp
-nohup python src/stage3_decision/decision_agent.py > logs/s3_restart.log 2>&1 &
-```
-
----
-
-## 四、脚本使用说明
-
-### OpenAPI 与无模型 Mock
-
-不启动 FAISS、OCR 和 Qwen 也可与前端联调：
-
-```bash
-# 启动契约 Mock（端口 8000）
-python -m uvicorn src.api.mock_app:app --host 127.0.0.1 --port 8000
-
-# 重新生成固定 OpenAPI
-python scripts/export_openapi.py
-```
-
-固定文件位于 `artifacts/openapi.json`。Mock 内置任务 `TASK_MOCK_FAILED`，
-前端可用它验证失败状态和手动重试。Mock 只使用合成候选人，不读取本地简历和模型文件。
-
-### `start_all.sh` — 一键启动
-
-```bash
-bash scripts/start_all.sh           # 生产模式：后台运行，日志落盘
-bash scripts/start_all.sh --dev     # 开发模式：前台运行，热重载，Ctrl+C 停止
-bash scripts/start_all.sh --force   # 强制模式：跳过端口检查，先杀旧进程
-bash scripts/start_all.sh --help    # 查看帮助
-```
-
-**开发模式 vs 生产模式对比**：
-
-| | 开发模式 `--dev` | 生产模式（默认） |
+| 组件 | 位置/端口 | 职责 |
 |---|---|---|
-| 主网关 | 前台 + `--reload` 热重载 | 后台 `nohup` |
-| S2 / S3 | 后台运行 | 后台运行 |
-| 日志 | 终端直接看 + 落盘 | 落盘 `logs/`，带时间戳软链接 |
-| 停止 | `Ctrl+C` 一键全停 | `bash scripts/stop_engines.sh` |
-| PID 文件 | 不生成 | 生成到 `run/` |
+| 正式前端 | Windows `D:\resume-parser\code\frontend-next` | 上传、英文JD、SSE、详情、CSV、会话清空 |
+| 网关/Stage1 | `/root/resume`，8000 | PyMuPDF文字层、CPU BGE/FAISS、队列、会话和结果 |
+| V3 OCR | 127.0.0.1:8002 | DeepSeek-OCR与冻结V3 Adapter，图片到五区JSON |
+| Qwen评分 | 127.0.0.1:8001 | 本地Qwen7B与评分Adapter，六维评分与英文解释 |
 
-### `stop_engines.sh` — 一键停止
+正式入口只使用一张物理GPU，默认GPU1。两个模型服务共享这张卡，进程内看到cuda:0；Stage1与FAISS在CPU。进程内cuda:0不等于物理卡0。
 
-```bash
-bash scripts/stop_engines.sh           # 优雅关停（SIGTERM，等待 5 秒）
-bash scripts/stop_engines.sh --force   # 强制关停（SIGKILL，含 Docker）
-```
+流程：图片/PDF/ZIP上传与校验 → 原生文本Top25及无文字层图片旁路 → PDF各页拼为一张完整长图 → V3 JSON提取及既有修复/规范化/短Prompt重试 → 必要时原文兜底 → Qwen评分 → 排名后截取展示人数。
 
-### `debug_ocr.py` — OCR 诊断工具
+Top25是文本召回数，旁路额外进入，不是所有上传人的最优排名保证。最终展示1–25人、默认5，与召回数分开。五区为basics/work/education/projects/skills；评分保留overall_score及technical、experience、education、communication、leadership、stability六维。pros/cons/advice为英文。不要改成四维、把失败填0或让前端重算总分。
 
-```bash
-# 对单份简历做完整诊断（嵌入文本检测 + 整页 OCR + 局部裁剪对比）
-python scripts/debug_ocr.py data/raw_resumes/程序员.pdf
+### 配置与权重
 
-# 只诊断第 2 页
-python scripts/debug_ocr.py ~/resume.pdf --pages 2
+- OCR配置在 `src/stage2_vision/router.py`；`RESUME_OCR_ADAPTER`可明确覆盖，源码默认V3-3000 epoch2。
+- 评分配置在 `src/stage3_decision/decision_agent.py`；`RESUME_QWEN_ADAPTER`可明确覆盖，源码默认Qwen评分V3-2500继续训练的best_adapter。
+- Stage1沿用原BGE配置，正式入口强制CPU；英文Embedding基线实验不是生产配置。
+- 模型、Adapter、Prompt与生成参数一起决定行为。有效环境变量与冻结发布清单需要共同核对；不要随意换Adapter、裁短输入或修改评分权重。源码已更新不代表运行中进程已加载新版本。
 
-# 跳过裁剪对比（只做整页 OCR）
-python scripts/debug_ocr.py test.pdf --no-crop
-```
+## 2. 启停与连接
 
-输出示例：
-```
-════════════════════════════════════════════════════
-  🔍 Nexus Core OCR 诊断工具
-  PDF: 程序员.pdf | 模型: deepseek-ocr
-════════════════════════════════════════════════════
-
-  PDF 总页数: 2
-
-──────────────────────────────────────────────────
-  📄 第 1/2 页
-──────────────────────────────────────────────────
-  [步骤 1] 检查嵌入式文本层...
-  ✅ 存在嵌入文本 (长度: 856 字符)
-
-  [步骤 2] 整页 OCR (scale=2.0)...
-  目标: P1 整页 | 尺寸: 1192x1684 | 耗时: 12.3s | 长度: 1420 字符
-  内容预览: ...
-```
-
-### 其他脚本
+正式入口 `scripts/start_all.sh` 转交 `scripts/start_integrated.sh`，不支持旧的开发热重载或跳过检查启动方式。启动前先检查GPU及端口，不干扰其他人的任务：
 
 ```bash
-python scripts/check_gpu.py         # 检查 GPU 是否可用
-python scripts/download_models.py   # 下载 BGE 向量模型
-python scripts/download_qwen.py     # 下载 Qwen 决策模型
+cd /root/resume
+nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+bash scripts/start_all.sh --help
 ```
 
----
-
-## 五、API 接口速查
-
-### 主网关 (8000)
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| `POST` | `/api/v1/session` | 创建临时浏览器会话 |
-| `POST` | `/api/v1/session/{session_id}/heartbeat` | 续期并取消待清理状态 |
-| `POST` | `/api/v1/session/{session_id}/release` | 页面关闭时登记延迟清理 |
-| `POST` | `/api/v1/task/submit` | 提交评估任务 |
-| `GET` | `/api/v1/task/stream/{task_id}` | SSE 流式获取进度 |
-| `GET` | `/api/v1/task/result/{task_id}` | 获取最终结果 |
-| `GET` | `/api/v1/task/{task_id}` | 获取任务状态 |
-| `POST` | `/api/v1/task/{task_id}/cancel` | 取消排队或运行中的任务 |
-| `POST` | `/api/v1/task/retry/{task_id}` | 重试允许重试的失败任务 |
-| `POST` | `/api/v1/database/upload` | 批量上传简历 PDF |
-| `GET` | `/api/v1/database/batch/{batch_id}` | 获取入库批次状态 |
-| `GET` | `/api/v1/database/resumes` | 列出已入库简历 |
-| `DELETE` | `/api/v1/database/resume/{resume_id}` | 删除 PDF、向量及关联元数据 |
-
-任务和数据库接口必须携带 `X-Resume-Session-ID`。SSE 因浏览器
-`EventSource` 无法设置自定义请求头，使用 `session_id` 查询参数。前端将
-会话 ID 保存于 `sessionStorage`：刷新继续使用，关闭标签页后由 release
-接口和 30 分钟无活动超时共同保证清理。
-
-### S2 视觉引擎 (8002)
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| `POST` | `/v1/extract_resume` | 图片路径 → OCR 文本 |
-
-### S3 决策大脑 (8001)
-
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| `POST` | `/v1/evaluate` | JD + 简历文本 → 评估 JSON |
-
-### 快速测试
+仅在确认物理GPU1空闲、8000/8001/8002无冲突并获准启动后：
 
 ```bash
-# 提交任务
-curl -X POST http://localhost:8000/api/v1/task/submit \
-  -H "Content-Type: application/json" \
-  -d '{"jd_text": "后端工程师，精通Python", "target_count": 5}'
-
-# 查询结果（替换 TASK_ID）
-curl http://localhost:8000/api/v1/task/result/TASK_ID
-
-# 直接测 S3
-curl -X POST http://localhost:8001/v1/evaluate \
-  -H "Content-Type: application/json" \
-  -d '{"jd_text": "后端工程师", "resume_text": "张三，3年Python后端..."}'
+RESUME_GPU=1 bash scripts/start_all.sh
 ```
 
----
+入口检查选定GPU计算任务、端口和启动锁，固定单任务推理。S2用 `/root/miniconda3/envs/resume_train/bin/python`；S3与网关用 `/root/miniconda3/envs/resume_backend/bin/python`，不要随意用其他环境启动模型。
 
-## 六、日志与调试
+网关脚本与直接Python入口默认127.0.0.1；明确的 `RESUME_GATEWAY_HOST` 可覆盖，已有环境/`.env`若显式设为0.0.0.0仍生效。本机默认不等于账号认证或公网安全；公网发布前须另验访问控制、代理与资源限额。两个模型端口保持本机，不给浏览器直连。
 
-### 6.1 日志文件位置
+Windows使用既有SSH配置LabServer；本地端口可换，但要同步前端API代理配置：
 
-```
-logs/
-├── api.log                   # 主网关日志
-├── s2_router.log             # S2 路由层日志
-├── s2_inference.log          # S2 Ollama 推理日志
-├── s3.log                    # S3 决策日志
-├── gateway_latest.log -> ... # 最新主网关日志（软链接）
-├── s2_vision_latest.log -> ...
-└── s3_decision_latest.log -> ...
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 LabServer
 ```
 
-### 6.2 实时查看日志
+保持隧道终端运行。8000占用/被Windows保留时先查原因，不结束未知进程；更换本地端口并同步代理。前端依赖已安装时，在正式目录运行 `npm.cmd run dev:real -- --host 127.0.0.1`，以实际输出端口为准。
+
+停止前确认没有需要保留的任务，使用仅匹配本项目PID、目录和命令身份的脚本：
 
 ```bash
-# 查看所有日志（推荐开发时使用）
-tail -f logs/api.log logs/s2_router.log logs/s3.log
-
-# 只看某个引擎
-tail -f logs/s3.log
-
-# 带过滤
-tail -f logs/api.log | grep "ERROR"
+cd /root/resume
+bash scripts/stop_engines.sh --help
+bash scripts/stop_engines.sh
 ```
 
-### 6.3 日志级别
+不要按端口强杀未知进程，不用旧Docker/Ollama停止指令。普通停止后仍未结束时先查原因，不跳过检查重复启动。模型超时隔离是网关进程内状态，不能单独重启网关来绕过隔离，让旧模型继续使用图片/GPU。
 
-所有 Python 日志使用 `src/utils/logger.py` 的 `setup_logger`，默认级别为 `INFO`。  
-要开启 DEBUG 级别，在代码中临时修改：
+## 3. 接口与生命周期
 
-```python
-logger.setLevel(logging.DEBUG)
-```
+普通接口均在 `/api/v1`，通用响应有code/msg/data/request_id，错误含error.type/retryable/details。健康/能力不要求会话；业务接口用X-Resume-Session-ID，SSE使用session_id查询参数。会话编号不是用户账号或跨会话授权。
 
-### 6.4 调试技巧
+| 接口 | 作用 |
+|---|---|
+| GET `/system/health`、`/system/capabilities` | 健康与输入/功能限制 |
+| POST `/session`、`/session/{id}/heartbeat`、`/session/{id}/release` | 创建、续期、关闭清理登记 |
+| POST/GET `/session/{id}/reset` | 清空当前批次、查询清理，保留会话与模型 |
+| POST `/database/upload` | 图片/PDF/ZIP，浏览器不解压 |
+| GET `/database/batch/{id}`、`/database/upload-request/{request_id}` | 批次查询、丢失响应恢复 |
+| GET `/database/resumes`、DELETE `/database/resume/{id}` | 当前会话有效简历与删除 |
+| POST `/task/submit` | jd_text/target_count及当前简历快照 |
+| GET `/task/{id}`、`/task/stream/{id}`、`/task/result/{id}` | 状态、SSE、结果 |
+| GET `/resume/{id}/original` | 鉴权后返回图片/PDF，PDF兼容接口仍保留 |
 
-- **OCR 质量差**：用 `python scripts/debug_ocr.py <pdf>` 诊断，调整 `DEFAULT_SCALE` 或条带切割参数
-- **S3 输出 JSON 解析失败**：查看 `logs/s3.log`，搜索 "原始输出" 查看模型原始返回
-- **向量召回不准**：运行 `python src/stage1_recall/pipeline_demo.py` 做交互式检索测试
-- **端口被占用**：`fuser 8000/tcp` 查看占用进程，或用 `bash scripts/stop_engines.sh --force` 清理
+取消/重试兼容API仍在，不代表应在前端加自动重跑。重连只查原任务，不创建新任务。
 
----
+- 格式、大小、数量、解包与像素限制读取capabilities。ZIP成员路径仅作元数据，不作磁盘路径。
+- JD trim后最多4096 UTF-8字节，不是4096词；不静默截断。组合评分超过8192 token明确报MODEL_INPUT_TOO_LONG。
+- PDF默认最多12页、4000万长图像素，多页拼长图不等于batch=页数；识别质量仍需实际验收。
+- 恢复能力存在时，POST前存请求编号并发X-Upload-Request-ID；超时/刷新后只GET查询，不自动重传。404可能是尚未解析请求体或记录已过保留期，不能当作未接收。继续查询或由用户明确确认清空后开始。
+- 当前标签页sessionStorage保存会话与请求标记。默认60秒心跳、1800秒无活动过期、release宽限15秒、清理循环5秒。服务端清空不同于清本地选择。
+- 失败与真正低分分开，部分成功照实显示失败数量。结果要求task_id匹配、status=succeeded；畸形响应不包装成成功空列表。
+- CSV由浏览器按展示候选生成，保留UTF-8 BOM、转义与公式文本防护，不另调模型。
 
-## 七、测试指南
+## 4. 持久化与故障
 
-### 7.1 当前可用的测试
+项目使用文件快照，不是关系数据库。运行/会话状态、原文件、旁路、指纹和FAISS是不同存储项。FAISS v2把向量与ID合在meta.json原子替换，兼容v1；不承诺全项目跨文件事务或物理断电一致性。
+
+运行/会话快照保存失败会产生PERSISTENCE_UNAVAILABLE，健康503、gateway=down。新会话/任务、心跳与release不能未保存就声称成功。任务状态保存失败会明确失败并清掉拟发布结果，不发completed；成功结果/批次读取前再严格确认运行快照，鉴权仍在故障信息之前。
+
+原清理循环重试失败快照，成功后解除对应降级，不重做OCR、评分或失败任务。存储恢复后查询原任务，不反复提交“测试恢复”，不在推理结束前删输入或索引。
+
+模型取消最多额外等30秒，不能确认退出就运行期隔离后续模型调用、保留输入直到确认结束。网络不可达不等于模型停止。本地渲染/检索取消也须等线程退出再删目录/放锁；没有强杀卡死原生线程的能力。
+
+历史孤立文件、人工损坏快照、跨文件事务、真实断电与公网可达性不由普通单测证明，需另行盘点和审批，不自动迁移/清扫实际简历。
+
+## 5. 测试、日志和代码规范
+
+明确运行CPU测试目录，避免根目录带固定路径/真实服务调用的手工脚本：
 
 ```bash
-# S1 端到端交互测试（需要先上传简历）
-python src/stage1_recall/pipeline_demo.py
-
-# 直接测试 Ollama OCR（需要一张测试图片）
-python test_api.py
-
-# GPU 环境检测
-python scripts/check_gpu.py
+cd /root/resume
+/root/miniconda3/envs/resume_backend/bin/python -m pytest tests -q
 ```
 
-### 7.2 建议补充的测试
+前端运行 `npm.cmd test`、`npm.cmd run lint`、`npm.cmd run build`。单测、ASGI与组件测试使用合成数据/替身，不等于真实GPU端到端验收。小批真实流程须另确认卡1安全空闲：上传→入库→JD→SSE→结果→刷新→原文件→CSV→会话清空。正式服务不热重载源码。
 
-- [ ] S3 API 单元测试（Mock Ollama 响应）
-- [ ] FAISS 索引构建/搜索正确性测试
-- [ ] Pipeline 端到端集成测试（用固定简历库 + 固定 JD）
-- [ ] Pydantic 类型护盾边界测试（故意输入错误类型）
-- [ ] SSE 流式接口超时测试
-
----
-
-## 八、常见问题
-
-### Q: 启动报 `ModuleNotFoundError: No module named 'src'`
-
-确保环境变量设置了：
-```bash
-export PYTHONPATH=$(pwd):$PYTHONPATH
-```
-或使用 `start_all.sh` 启动（它会自动设置）。
-
-### Q: S2 返回 500 / OCR 推理失败
-
-1. 检查 Ollama Docker 是否运行：`docker ps | grep ollama_s2`
-2. 检查模型是否已拉取：`docker exec ollama_s2 ollama list | grep deepseek-ocr`
-3. 查看推理日志：`tail -f logs/s2_inference.log`
-
-### Q: S3 加载模型时 OOM
-
-`system_config.yaml` 中 `stage3_decision` 设备改成 `"cpu"` 临时调试（会非常慢），或减小 `max_new_tokens`。
-
-### Q: FAISS 检索结果为空
-
-先确认已上传简历并入库：
-```bash
-curl -X POST http://localhost:8000/api/v1/database/upload \
-  -F "files=@data/raw_resumes/your_resume.pdf"
-```
-
-### Q: Windows/WSL 下路径不兼容
-
-所有脚本使用 `readlink -f $0` 动态获取绝对路径，已在 WSL 下验证通过。  
-如果手动指定路径，请使用 Linux 风格（`/home/lcing/...`，不要用 `C:\...`）。
-
-### Q: 开发模式下端口被占导致启动失败
-
-```bash
-bash scripts/stop_engines.sh --force   # 强制清空所有端口
-bash scripts/start_all.sh --dev        # 重新启动
-```
-
----
-
-## 九、编码规范
-
-### 日志
-- 使用项目统一的 `src/utils/logger.py` 中的 `setup_logger(name, filename)`
-- 每个模块有自己的 logger name 和日志文件
-- 关键步骤用中文日志，方便团队排查
-
-### 类型标注
-- API 层使用 Pydantic 定义输入输出 Schema
-- 核心逻辑函数使用 Python type hints
-
-### 错误处理
-- S2/S3 微服务层：返回 `{"code": 200/500, "data"/"msg": ...}`
-- 主网关层：使用 `_get_fallback_data()` 兜底，保证前端不报错
-- 关键边界加 Pydantic 类型清洗护盾（参考 `main.py` 中的 `int()` 强制转换）
-
-### Git
-- 基础分支：`main`
-- 开发前先拉最新：`git pull`
-- 提交信息用中文描述改动
-
----
-
-> 📝 **最后更新**: 2026-06-02  
-> ✉️ **问题反馈**: lching8060@gmail.com
+- 沿用 `src/utils/logger.py` 的统一logger/setup_logger，模块独立logger名；关键步骤可用中文。
+- 启动输出：logs/gateway_integrated.log、s2_integrated.log、s3_integrated.log，PID在run/。查request_id与安全错误类型，不把简历正文、模型输入、密钥或内部路径抄进公开日志。
+- API用Pydantic定义输入/输出，核心逻辑保留Python类型标注；结构合法不等于事实正确。
+- 不再用空数据、空JSON或0分伪装成功。模型、存储和解析失败分别处理。
+- 保留main与用户改动，代码/配置/契约/测试分项提交，私有数据和实验输出不提交；说明准确，不加工具署名，未授权不推送或部署。
+- 当前行为共同核对源码、Windows self/完整系统接入契约.md和正式前端docs的补充条款。历史研究脚本和未实现设想不是上线功能。
