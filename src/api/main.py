@@ -996,6 +996,23 @@ async def get_session_reset_status(session_id: str, request: Request):
               "status": "resetting" if ACTIVE_SESSIONS[session_id].get("resetting") else "ready"})
 
 
+async def run_local_work(function, *args):
+    worker = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Do not release shared state or inputs while a native worker still uses them.
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+
+def query_recall(jd_text: str):
+    jd_tensor = S1Engine.vectorizer.encode([jd_text])
+    jd_vector_np = jd_tensor.cpu().numpy() if hasattr(jd_tensor, "cpu") else jd_tensor.numpy()
+    return S1Engine.faiss_engine.search(
+        jd_vector_np, top_k=max(25, len(getattr(S1Engine.faiss_engine, "doc_ids", []))))
+
+
 async def extract_recalled_resume(filename: str) -> dict[str, Any]:
     owner = RESUME_SESSION_OWNERS.get(filename, "")
     key = (owner, RESUME_FILE_HASHES.get(filename, filename), EXTRACTION_CONFIG_VERSION)
@@ -1003,12 +1020,12 @@ async def extract_recalled_resume(filename: str) -> dict[str, Any]:
         return dict(EXTRACTION_CACHE[key], resume_id=filename,
                     source_filename=RESUME_SOURCE_FILENAMES.get(filename, filename))
     pdf_path = os.path.join(RAW_RESUME_DIR, filename)
-    native = S1Engine.extractor.extract_text(pdf_path) if filename.lower().endswith(".pdf") else ""
+    native = await run_local_work(S1Engine.extractor.extract_text, pdf_path) if filename.lower().endswith(".pdf") else ""
     directory = tempfile.mkdtemp(prefix="resume-document-")
     retained = False
     try:
         image_path = os.path.join(directory, "document.png")
-        render_document(pdf_path, image_path)
+        await run_local_work(render_document, pdf_path, image_path)
         try:
             extraction = await AIModelClient.call_vision_service(image_path, job_id=filename)
         except AIModelServiceError as error:
@@ -1066,25 +1083,7 @@ async def pipeline_worker(task_id: str, jd_text: str, target_count: int):
                 else all_indexed_resume_ids
             )
             if indexed_resume_ids:
-                jd_tensor = S1Engine.vectorizer.encode([jd_text])
-                jd_vector_np = (
-                    jd_tensor.cpu().numpy()
-                    if hasattr(jd_tensor, "cpu")
-                    else jd_tensor.numpy()
-                )
-                search_results = S1Engine.faiss_engine.search(
-                    jd_vector_np,
-                    top_k=max(
-                        25,
-                        len(
-                            getattr(
-                                S1Engine.faiss_engine,
-                                "doc_ids",
-                                [],
-                            )
-                        ),
-                    ),
-                )
+                search_results = await run_local_work(query_recall, jd_text)
                 if session_id:
                     search_results = [
                         result
