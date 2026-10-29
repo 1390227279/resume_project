@@ -56,6 +56,34 @@ def test_context_overflow_does_not_repeat_on_base(raw):
     assert generate.call_count == 1
 
 
+@pytest.mark.parametrize("token_count,accepted", [(8192, True), (8193, False)])
+def test_exact_scoring_input_budget_before_device_or_generation(monkeypatch, token_count, accepted):
+    import torch
+    class Inputs(dict):
+        @property
+        def input_ids(self): return self["input_ids"]
+        def to(self, device):
+            assert accepted, "overlong input must not reach device placement"
+            return self
+    class Tokenizer:
+        eos_token_id = 1
+        def apply_chat_template(self, *args, **kwargs): return "synthetic prompt"
+        def __call__(self, *args, **kwargs):
+            return Inputs(input_ids=torch.ones((1, token_count), dtype=torch.long))
+        def decode(self, *args, **kwargs): return "score-output"
+    model = Mock()
+    model.generate.return_value = torch.ones((1, token_count + 1), dtype=torch.long)
+    monkeypatch.setattr(agent.ModelEngine, "tokenizer", Tokenizer())
+    monkeypatch.setattr(agent.ModelEngine, "model", model)
+    monkeypatch.setattr(agent.ModelEngine, "device", "cpu")
+    if accepted:
+        assert agent.generate_model_response([]) == "score-output"
+        assert model.generate.call_count == 1
+    else:
+        with pytest.raises(ModelInputTooLongError): agent.generate_model_response([])
+        assert model.generate.call_count == 0
+
+
 @pytest.fixture
 def anyio_backend(): return "asyncio"
 
