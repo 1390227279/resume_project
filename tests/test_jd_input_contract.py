@@ -47,6 +47,27 @@ def test_long_jd_query_uses_tail_and_short_query_is_unchanged():
     np.testing.assert_array_equal(short, [[1., 0.]])
 
 
+def test_query_windows_keep_original_text_without_wordpiece_roundtrip():
+    from src.stage1_recall.vectorizer import ResumeVectorizer
+    class Tokenizer:
+        def encode(self, text, **kwargs): return list(text)
+        def decode(self, tokens, **kwargs): return "##" + "".join(tokens)
+        def num_special_tokens_to_add(self, **kwargs): return 2
+    class Model:
+        max_seq_length = 6
+        tokenizer = Tokenizer()
+        seen = []
+        def encode(self, texts, **kwargs):
+            self.seen = list(texts)
+            return np.tile(np.asarray([[1., 0.]], dtype=np.float32), (len(texts), 1))
+    vectorizer = ResumeVectorizer.__new__(ResumeVectorizer)
+    vectorizer.model, vectorizer.device = Model(), "cpu"
+    text = " Interoperability; final certificate!"
+    vectorizer.encode([text])
+    assert "".join(vectorizer.model.seen) == text
+    assert all(len(part) + 2 <= 6 for part in vectorizer.model.seen)
+
+
 @pytest.mark.parametrize("raw", [False, True])
 def test_context_overflow_does_not_repeat_on_base(raw):
     req = agent.EvaluateRequest(jd_text="JD", resume_text="visible raw" if raw else "",

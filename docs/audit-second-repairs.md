@@ -24,6 +24,8 @@ Backend gate: `/root/miniconda3/envs/resume_backend/bin/python -m pytest tests -
 
 The JD byte limit is an explicit conservative admission budget, not a guarantee that every JD+OCR resume fits the scoring budget. Combined-input checks remain exact, with no hidden truncation. Query window pooling changes only long-JD representation; it does not prove improved ranking metrics and is not a new benchmark result.
 
+Long query windows are slices of the exact original characters, with their token counts checked against the encoder payload budget. They are not decoded WordPiece windows: decoding a window starting with a continuation token can add `##` artifacts and incorrectly exceed the budget. Concatenating the windows preserves every original character, including the final requirements.
+
 Version-2 FAISS metadata will carry the serialized vectors and ID map together. The legacy binary remains untouched for compatibility/rollback; runtime discovery must recognize metadata-only snapshots. This avoids adding generation directories or per-file hash checks.
 
 ## Format and operation

@@ -53,12 +53,23 @@ class ResumeVectorizer:
             if len(tokens) <= budget:
                 chunks.append(text)
             else:
-                for offset in range(0, len(tokens), budget):
-                    chunk = tokenizer.decode(tokens[offset:offset + budget], skip_special_tokens=False,
-                                             clean_up_tokenization_spaces=False)
-                    if len(tokenizer.encode(chunk, add_special_tokens=False, truncation=False, verbose=False)) > budget:
-                        raise ValueError("岗位文本无法安全分块，请精简异常字符后重试")
-                    chunks.append(chunk)
+                # Slice original characters, not decoded WordPieces: a window
+                # beginning with ##suffix can expand when encoded again.
+                cursor = 0
+                while cursor < len(text):
+                    low, high, end = cursor + 1, len(text), cursor
+                    while low <= high:
+                        middle = (low + high) // 2
+                        count = len(tokenizer.encode(text[cursor:middle], add_special_tokens=False,
+                                                     truncation=False, verbose=False))
+                        if count <= budget:
+                            end, low = middle, middle + 1
+                        else:
+                            high = middle - 1
+                    if end == cursor:
+                        raise ValueError("岗位文本包含无法安全编码的字符")
+                    chunks.append(text[cursor:end])
+                    cursor = end
             ranges.append((start, len(chunks)))
         with torch.no_grad():
             embeddings = self.model.encode(
