@@ -14,7 +14,8 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
-async def test_render_is_off_loop_and_cancellation_retains_inputs_until_native_exit(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_render_is_off_loop_and_cancellation_retains_inputs_until_native_exit(monkeypatch, tmp_path, cancel_count):
     entered, release = threading.Event(), threading.Event()
     observed = {}
     loop_thread = threading.get_ident()
@@ -42,6 +43,12 @@ async def test_render_is_off_loop_and_cancellation_retains_inputs_until_native_e
         assert not pending.done()
         assert observed["directory"].is_dir()
         assert not vision.await_count
+        for _ in range(cancel_count - 1):
+            pending.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not pending.done()
+            assert observed["directory"].is_dir()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await pending

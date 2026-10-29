@@ -1039,7 +1039,15 @@ async def run_local_work(function, *args):
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
         # Do not release shared state or inputs while a native worker still uses them.
-        await asyncio.gather(worker, return_exceptions=True)
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
         raise
 
 
