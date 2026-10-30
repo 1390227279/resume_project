@@ -1,6 +1,6 @@
 # 简历结构化与筛选系统开发手册
 
-更新：2026-10-29。本文替代2026-06-02版的双卡、Ollama、条带OCR、跳过检查启动与开发热重载说明。历史研究脚本不作为正式部署入口。
+更新：2026-10-30。本文替代2026-06-02版的双卡、Ollama、条带OCR、跳过检查启动与开发热重载说明。历史研究脚本不作为正式部署入口。
 
 ## 1. 正式系统
 
@@ -38,6 +38,16 @@ bash scripts/start_all.sh --help
 
 ```bash
 RESUME_GPU=1 bash scripts/start_all.sh
+```
+
+启动时会依次提示：准备启动并检查资源、检查通过后加载模型、三个服务健康检查通过。最后保留 `SYSTEM_INTEGRATION_READY GPU=1` 标记；看到加载提示不代表已就绪，不要重复启动。若失败会提示检查日志，并回收本次已启动的服务。GPU/端口/锁检查不通过则直接退出，不会结束其他任务。
+
+```text
+🚀 准备启动 Nexus Core 全链路服务（物理 GPU 1）...
+   正在检查选定 GPU、服务端口和启动锁；不会停止其他任务。
+[✓] 检查通过，正在加载 V3 视觉引擎和 Qwen 评分模型，请稍候...
+[✓] 视觉引擎、评分模型和主网关均已通过健康检查，可以连接前端。
+SYSTEM_INTEGRATION_READY GPU=1
 ```
 
 入口检查选定GPU计算任务、端口和启动锁，固定单任务推理。S2用 `/root/miniconda3/envs/resume_train/bin/python`；S3与网关用 `/root/miniconda3/envs/resume_backend/bin/python`，不要随意用其他环境启动模型。

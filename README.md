@@ -6,6 +6,8 @@
 
 Nexus Core 是一个基于大模型的智能简历筛选系统，采用 **RAG 语义召回 + 视觉 OCR + LLM 决策** 三阶段漏斗式流水线架构。
 
+> 当前部署说明（2026-10-30）：正式系统为单卡 V3 OCR + Qwen Adapter，Stage1 在 CPU；以 [DEVELOPMENT.md](./DEVELOPMENT.md) 为准。下文旧版 Ollama、GPU FAISS 和环境准备内容为历史说明，不作为当前启动步骤。
+
 ## ✨ 核心特性
 
 - **🧠 三阶段流水线**: S1 向量召回 (BGE + FAISS) → S2 视觉 OCR (Ollama DeepSeek-OCR) → S3 决策评估 (Qwen-7B)
@@ -96,11 +98,12 @@ conda activate resume_backend
 # 首次部署时创建本地配置；.env 不会提交到 Git
 test -f .env || install -m 600 .env.example .env
 
-# 开发模式（前台 + 热重载，Ctrl+C 一键停止）
-bash scripts/start_all.sh --dev
+# 先确认选定 GPU 空闲、8000/8001/8002 没有冲突
+nvidia-smi
+ss -ltnp | grep -E ':(8000|8001|8002)\b' || true
 
-# 生产模式（后台运行）
-bash scripts/start_all.sh
+# 正式模式（后台运行，只使用物理 GPU1；不支持 --dev）
+RESUME_GPU=1 bash scripts/start_all.sh
 
 # 查看统一健康状态
 curl http://127.0.0.1:8000/api/v1/system/health
@@ -110,6 +113,8 @@ bash scripts/stop_engines.sh
 ```
 
 启动脚本会自动加载 `.env`，在 GPU 已被占用或服务端口冲突时安全退出，并在三个服务全部通过健康检查后才报告成功。停止脚本不会按端口杀进程，也不会关闭共享的 `ollama_s2` 容器。
+
+终端会显示资源检查、模型加载、全部就绪提示，最后输出 `SYSTEM_INTEGRATION_READY GPU=1`。加载期间请等待，不要重复执行；失败时按提示查看 `logs/s2_integrated.log`、`logs/s3_integrated.log`、`logs/gateway_integrated.log`。启动/停止不会自动开关 Windows 上的 SSH 隧道或前端。
 
 无模型前端联调：
 
