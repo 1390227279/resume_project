@@ -14,8 +14,8 @@ export CUDA_VISIBLE_DEVICES="${RESUME_GPU:-1}"
 export RESUME_OCR_DEVICE=cuda:0 RESUME_QWEN_DEVICE=cuda:0
 export RESUME_RECALL_DEVICE=cpu RESUME_FAISS_GPU=0 TASK_TIMEOUT_SECONDS=14400
 export RESUME_MAX_CONCURRENT_TASKS=1
-S2_PY=/root/miniconda3/envs/resume_train/bin/python
-APP_PY=/root/miniconda3/envs/resume_backend/bin/python
+S2_PY="${RESUME_OCR_PYTHON:-/root/miniconda3/envs/resume_train/bin/python}"
+APP_PY="${RESUME_APP_PYTHON:-/root/miniconda3/envs/resume_backend/bin/python}"
 echo ""
 echo "🚀 准备启动 Nexus Core 全链路服务（物理 GPU $CUDA_VISIBLE_DEVICES）..."
 echo "   正在检查选定 GPU、服务端口和启动锁；不会停止其他任务。"

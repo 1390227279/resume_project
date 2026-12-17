@@ -6,7 +6,7 @@ from src.utils.logger import logger
 class ResumeVectorizer:
     def __init__(self, model_name_or_path: str = "BAAI/bge-small-zh-v1.5"):
         local_path = os.path.abspath(os.path.join(os.path.dirname(__file__), f"../../models/{model_name_or_path.split('/')[-1]}"))
-        actual_path = local_path if os.path.exists(local_path) else model_name_or_path
+        actual_path = os.getenv("RESUME_BGE_MODEL") or (local_path if os.path.exists(local_path) else model_name_or_path)
         
         self.device = os.getenv("RESUME_RECALL_DEVICE", "cpu")
         

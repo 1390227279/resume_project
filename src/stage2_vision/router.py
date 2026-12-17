@@ -24,7 +24,7 @@ async def lifespan(app):
     from peft import PeftModel
     from transformers import AutoModel, AutoTokenizer
     config = load_config(CONFIG)
-    base_path = config["baseline"]["base_model"]
+    base_path = os.getenv("RESUME_OCR_BASE", config["baseline"]["base_model"])
     tokenizer = AutoTokenizer.from_pretrained(base_path, trust_remote_code=True, local_files_only=True)
     base = AutoModel.from_pretrained(base_path, trust_remote_code=True, local_files_only=True,
         torch_dtype=torch.float16, _attn_implementation="eager", use_safetensors=True).eval().to(os.getenv("RESUME_OCR_DEVICE", "cuda:0"))

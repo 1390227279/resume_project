@@ -15,7 +15,7 @@ from src.api.schemas import ParsedResumeSchema
 from src.api.inference_control import InferenceControl, controlled_inference
 from src.api.input_limits import validate_jd_text, ModelInputTooLongError, MAX_SCORING_INPUT_TOKENS
 
-BASE = str(ROOT / "models/qwen-7b-chat")
+BASE = os.getenv("RESUME_QWEN_BASE", str(ROOT / "models/qwen-7b-chat"))
 ADAPTER = os.getenv("RESUME_QWEN_ADAPTER", str(ROOT / "training/tasks/resume_jd_scoring/runs/qwen_matching_v3_2500_continue_epoch2_v1_20261009_113224/best_adapter"))
 LOCK = threading.Lock()
 CONTROL = InferenceControl()
