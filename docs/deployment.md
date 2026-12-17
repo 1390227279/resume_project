@@ -18,3 +18,5 @@ python -m pip install --index-url https://download.pytorch.org/whl/cu121 'torch=
 ```
 
 应用环境安装 `python -m pip install -r requirements/backend.txt`，OCR 环境安装 `python -m pip install -r requirements/vision.txt`，应用环境需跑测试时改用 `requirements/dev.txt`。安装后执行 `python -m pip check`。这些是按在线环境整理的直接依赖版本，不是完整传递依赖锁，也不替代私有环境备份；基座附带的自定义代码仍随模型资产恢复。
+
+可分别用对应环境的 Python 执行 `python scripts/check_runtime_dependencies.py backend` 和 `python scripts/check_runtime_dependencies.py vision` 核对直接依赖版本，不会加载模型。
