@@ -1,6 +1,6 @@
 # 简历结构化与筛选系统开发手册
 
-更新：2026-10-30。本文替代2026-06-02版的双卡、Ollama、条带OCR、跳过检查启动与开发热重载说明。历史研究脚本不作为正式部署入口。
+部署和模型资产准备见 [部署与迁移](docs/deployment.md)。本文替代2026-06-02版的双卡、Ollama、条带OCR、跳过检查启动与开发热重载说明。历史研究脚本不作为正式部署入口。
 
 ## 1. 正式系统
 
@@ -50,7 +50,7 @@ RESUME_GPU=1 bash scripts/start_all.sh
 SYSTEM_INTEGRATION_READY GPU=1
 ```
 
-入口检查选定GPU计算任务、端口和启动锁，固定单任务推理。S2用 `/root/miniconda3/envs/resume_train/bin/python`；S3与网关用 `/root/miniconda3/envs/resume_backend/bin/python`，不要随意用其他环境启动模型。
+入口检查选定GPU计算任务、端口和启动锁，固定单任务推理。实验室默认使用 resume_train（S2）和 resume_backend（S3 与网关）；迁移时使用 RESUME_OCR_PYTHON 和 RESUME_APP_PYTHON 指定兼容环境。
 
 网关脚本与直接Python入口默认127.0.0.1；明确的 `RESUME_GATEWAY_HOST` 可覆盖，已有环境/`.env`若显式设为0.0.0.0仍生效。本机默认不等于账号认证或公网安全；公网发布前须另验访问控制、代理与资源限额。两个模型端口保持本机，不给浏览器直连。
 
