@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-OCR 调试工具 — 用于诊断简历 PDF 的 OCR 质量
+旧版 Ollama OCR 调试工具；不适用于正式推理链路。
 
 用法:
-  python scripts/debug_ocr.py /path/to/resume.pdf           # 完整诊断
-  python scripts/debug_ocr.py /path/to/resume.pdf --pages 1  # 仅诊断第 1 页
-  python scripts/debug_ocr.py /path/to/resume.pdf --no-crop  # 跳过裁剪对比
+  python scripts/legacy/debug_ollama_ocr.py /path/to/resume.pdf
 """
 
 import argparse
@@ -149,9 +147,9 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python scripts/debug_ocr.py data/raw_resumes/程序员.pdf
-  python scripts/debug_ocr.py ~/my_resume.pdf --pages 2
-  python scripts/debug_ocr.py test.pdf --no-crop
+  python scripts/legacy/debug_ollama_ocr.py data/raw_resumes/程序员.pdf
+  python scripts/legacy/debug_ollama_ocr.py ~/my_resume.pdf --pages 2
+  python scripts/legacy/debug_ollama_ocr.py test.pdf --no-crop
         """,
     )
     parser.add_argument("pdf", nargs="?", help="简历 PDF 文件路径")

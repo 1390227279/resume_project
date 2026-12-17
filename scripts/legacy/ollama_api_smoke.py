@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""Historical Ollama smoke script; not used by the current backend."""
 import base64
 import requests
 import time
