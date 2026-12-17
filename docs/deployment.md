@@ -8,3 +8,13 @@
 4. 确认目标卡空闲、8000–8002 未占用，再执行 bash scripts/start_all.sh。以 SYSTEM_INTEGRATION_READY 和网关健康检查为准。只需连接网关，不对外暴露模型端口。停止用 bash scripts/stop_engines.sh。
 
 安装测试依赖后运行 python -m pytest tests -q。CPU 回归不证明模型加载或 GPU 端到端表现。接口、生命周期及故障处理见 [开发手册](../DEVELOPMENT.md)。
+
+## 新环境安装
+
+使用 Linux x86_64 Python 3.10，分别创建应用与 OCR 环境。在每个环境先执行：
+
+```bash
+python -m pip install --index-url https://download.pytorch.org/whl/cu121 'torch==2.5.1+cu121' 'torchvision==0.20.1+cu121'
+```
+
+应用环境安装 `python -m pip install -r requirements/backend.txt`，OCR 环境安装 `python -m pip install -r requirements/vision.txt`，应用环境需跑测试时改用 `requirements/dev.txt`。安装后执行 `python -m pip check`。这些是按在线环境整理的直接依赖版本，不是完整传递依赖锁，也不替代私有环境备份；基座附带的自定义代码仍随模型资产恢复。
