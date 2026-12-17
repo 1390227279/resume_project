@@ -14,11 +14,11 @@ HEALTH_TIMEOUT_SECONDS = 2.0
 
 async def _get_json(client: httpx.AsyncClient, url: str) -> dict[str, Any] | None:
     try:
-        response = await client.get(url)
+        response = await asyncio.wait_for(client.get(url), HEALTH_TIMEOUT_SECONDS)
         response.raise_for_status()
         data = response.json()
         return data if isinstance(data, dict) else None
-    except (httpx.HTTPError, ValueError, TypeError):
+    except (asyncio.TimeoutError, httpx.HTTPError, ValueError, TypeError):
         return None
 
 
@@ -36,16 +36,18 @@ def _ollama_has_model(data: dict[str, Any] | None, model_name: str) -> bool:
 
 async def collect_service_status(recall_ready: bool) -> dict[str, str]:
     timeout = httpx.Timeout(HEALTH_TIMEOUT_SECONDS)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         s2_openapi, s3_openapi = await asyncio.gather(
             _get_json(client, S2_OPENAPI_URL),
             _get_json(client, S3_OPENAPI_URL),
         )
 
-    ocr_ready = bool(s2_openapi and s2_openapi.get("ready") and s2_openapi.get("adapter"))
+    def ready(data):
+        adapter = data.get('adapter') if data else None
+        return bool(data and data.get('ready') is True and isinstance(adapter, str) and adapter.strip())
     return {
         "gateway": "up",
         "recall": "up" if recall_ready else "down",
-        "ocr": "up" if ocr_ready else "down",
-        "decision": "up" if s3_openapi and s3_openapi.get("ready") and s3_openapi.get("adapter") else "down",
+        "ocr": "up" if ready(s2_openapi) else "down",
+        "decision": "up" if ready(s3_openapi) else "down",
     }

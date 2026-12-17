@@ -825,6 +825,8 @@ async def attach_request_id(request: Request, call_next):
         response.headers[REQUEST_ID_HEADER] = request_id
         return response
     response = await call_next(request)
+    if request.url.path.startswith("/api/v1/system/"):
+        response.headers["Cache-Control"] = "no-store"
     response.headers[REQUEST_ID_HEADER] = request_id
     return response
 
@@ -874,12 +876,14 @@ async def get_system_health(request: Request):
     if storage_failed:
         services["gateway"] = "down"
     is_healthy = all(status == "up" for status in services.values())
-    status_code = 200 if is_healthy else 503
     health_data = {
         "status": "ok" if is_healthy else "degraded",
         "services": services,
     }
     if not is_healthy:
+        health_data["unavailable_services"] = [
+            name for name, state in services.items() if state != "up"
+        ]
         return error_response(
             request=request,
             status_code=503,

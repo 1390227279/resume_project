@@ -40,6 +40,7 @@ async def test_failed_snapshots_degrade_health_until_both_failed_stores_recover(
     assert health.status_code == 503
     assert response_body(health)["error"]["type"] == "PERSISTENCE_UNAVAILABLE"
     assert response_body(health)["data"]["services"]["gateway"] == "down"
+    assert "gateway" in response_body(health)["data"]["unavailable_services"]
     assert "private disk path" not in health.body.decode()
     state.runtime.side_effect = None
     await gateway.run_local_work(gateway.retry_pending_state)

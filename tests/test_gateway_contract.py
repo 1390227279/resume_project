@@ -46,7 +46,7 @@ gateway_dependencies = {
     ),
     "src.api.services.ocr_client": fake_module(
         "src.api.services.ocr_client",
-        AIModelClient=Mock(),
+        AIModelClient=Mock(call_vision_service=AsyncMock()),
         AIModelServiceError=FakeModelServiceError,
     ),
     "src.stage1_recall.extractor": fake_module(
