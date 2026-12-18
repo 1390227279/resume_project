@@ -2,7 +2,7 @@
 
 南京大学大学生创新训练项目。将多栏简历、扫描件和带文字层的 PDF 整理为可复核的候选人列表。系统用于辅助初筛，最终判断由人完成。
 
-[前端与 Mock 演示](https://github.com/1390227279/resume-screening-frontend) · [部署与模型](docs/deployment.md) · [接口与运维](DEVELOPMENT.md) · [完整实验](docs/experiments.md) · [交付验收](docs/handoff.md)
+[公开演示（模拟评分）](https://resume.demo.chingl.top/) · [前端仓库](https://github.com/1390227279/resume-screening-frontend) · [部署与模型](docs/deployment.md) · [接口与运维](DEVELOPMENT.md) · [完整实验](docs/experiments.md) · [交付验收](docs/handoff.md)
 
 ## 从文件到排名
 
@@ -39,4 +39,4 @@ bash scripts/stop_engines.sh
 - scripts：启停与工具（scripts/legacy 仅存放历史 Ollama 工具）；tests：CPU 回归；artifacts/openapi.json 为 Mock 导出，实际业务接口需会话。
 - reports 与 docs/audit-* 为历史实验和修复记录，当前指标以完整实验为准。
 
-默认仅本机访问。临时会话不等于账号认证，请勿直接公开网关或提交简历、密钥、模型及运行快照。
+实验室后端仅供授权的本地联调，不接入公网。临时会话不等于账号认证，请勿直接公开网关或提交简历、密钥、模型及运行快照。
